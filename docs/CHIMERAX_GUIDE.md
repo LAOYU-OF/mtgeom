@@ -1,0 +1,105 @@
+# UCSF ChimeraX Plugin Guide (`ChimeraX-mtgeom`)
+
+`ChimeraX-mtgeom` brings the full `mtgeom` v6.1 numerical engine directly into **UCSF ChimeraX (1.6+ / 1.10)** with an interactive side-pane GUI, live trajectory scrubbing sync, a native `mtgeom analyze` command, and 4 toggleable 3D vector overlay layers.
+
+---
+
+## 1. Installation
+
+### For End Users (Single Self-Contained `.whl`, Zero External Dependencies)
+The plugin wheel bundles the pure-Python `mtgeom` core and uses ChimeraX's built-in `numpy` and `scipy` — **no external Python environment is required**.
+
+1. Download `chimerax_mtgeom-0.6.1-py3-none-any.whl` from the [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) page.
+2. Open UCSF ChimeraX and either:
+   - **Drag and drop** the `.whl` file directly into the ChimeraX window, **or**
+   - Run in the ChimeraX command line:
+     ```text
+     toolshed install "/path/to/chimerax_mtgeom-0.6.1-py3-none-any.whl"
+     ```
+3. Restart ChimeraX once after installation (or upgrade with `reinstall true`).
+
+To uninstall later:
+```text
+toolshed uninstall ChimeraX-mtgeom
+```
+
+### For Developers (Building from Source)
+Run the included sync & build script from the repository root:
+```bash
+# Windows example
+python scripts/build_chimerax_wheel.py --chimerax "D:/ChimeraX 1.10/bin/ChimeraX-console.exe" --install
+
+# macOS / Linux example
+python scripts/build_chimerax_wheel.py --chimerax ChimeraX --install
+```
+This automatically copies `src/mtgeom/` into `chimerax_bundle/src/_mtgeom/`, builds the standalone wheel into `chimerax_bundle/dist/`, and installs it into your local ChimeraX.
+
+---
+
+## 2. Interactive Side-Pane GUI (`Tools → Structure Analysis → mtgeom`)
+
+Open your microtubule structure or trajectory first:
+- **Static structure**: `File → Open...` (`PDB` or `mmCIF`, all-atom `CA` or Martini `BB`).
+- **MD trajectory**: Open the topology `PDB`, then load the `DCD` trajectory onto that model (`open traj.dcd structureModel #1`, or drag `traj.dcd` onto ChimeraX and associate it with `#1`).
+
+Then open **`Tools → Structure Analysis → mtgeom`**.
+
+### Panel Walkthrough
+
+1. **`mtgeom v6.1 Controls`**
+   - **`Target MT` (`Refresh`)**: Automatically tracks all open `AtomicStructure` models (updates live whenever models are opened or closed).
+   - **`Reference`**:
+     - `Auto (Frame 1 if traj / Self)`: For trajectories (`> 1` frames), automatically uses **Frame 1** as the user reference baseline (enabling live `Q_lat`, `Max Δd`, `RMSD_ref`, and red crack links!). For single static models, runs pure geometry (`self_structure_only`).
+     - Select another open model (e.g. `#2`) to compare two static structures (`#1` vs `#2`).
+   - **`Slice`**: `local_ptf` (default, orthogonal to smooth local centerline — bend-safe) or `global_z`.
+   - **`Atoms`**: `core` (tubulin structured core $\alpha$ 1–430 / $\beta$ 1–426) or `full` (all backbone atoms).
+   - **`Q Cutoff`**: Independent cutoffs for **`CG_BB` (`1.10 nm`)** and **`AA_CA` (`0.80 nm`)**; `mtgeom` automatically picks the cutoff matching the model's resolution.
+   - **`Analyze Current Frame`**: Runs the full v6.1 engine on the currently displayed frame and replaces/updates the 4 grouped 3D layers cleanly without duplicating models.
+   - **`Live Trajectory Sync`**: Check this box while viewing a trajectory — scrubbing or playing the ChimeraX trajectory slider automatically updates the 3D vectors, summary card, and tables in real time.
+
+2. **`3D Vector Layers & Views`**
+   - **`MT_Axis`**: Blue central axis cylinder + plus-end cone arrow (+ golden whole-tube bending arrow when bent).
+   - **`PF_Lines`**: Fitted protofilament lines color-coded by radial tilt (`Blue` = inward collapse, `Gray` = straight, `Red` = outward flaring).
+   - **`Interface_Links`**: Connects exact 3D monomer centroids **only** for `warning` (amber) and `separated` (thick red) lateral pairs; intact interfaces stay hidden to keep the 3D scene uncluttered.
+   - **`Reference_Overlay`**: Gray reference radius rings at minus/plus ends (hidden by default; check to visually compare flattening or radial shrinkage).
+   - Quick camera buttons: `End-on Ring`, `Side / Seam`, and `Reset View`.
+
+3. **`Whole-MT Summary Card`**
+   Displays topology class, monomer/PF count, `Seam` ID, radius $R$ (vs. reference $R_0$), PTF flattening $e_{\max}$, axial ratio $\eta_{\max}$, bend radius $R_{\text{bend}}$, $\bar{Q}_{\text{lat}}$, $F_{\text{lat,sep}}$, $\mathrm{RMSD}_{\text{ref}}$, and dynamic graph counts `N_det` (detached) & `abn` (lattice-attached abnormal).
+
+4. **`Protofilaments` & `Interfaces (Seam top)` Tables**
+   - **`Protofilaments`**: Per-PF monomer count, radial tilt $\theta_{\text{rad}}$, tip flaring $\theta_{\text{tip}}$, and line RMSE.
+   - **`Interfaces (Seam top)`**: Pins `★ Seam` at Row 1, showing `Max Δd (nm)`, `Min Q`, and color-highlighted `WARNING` (amber) / `SEPARATED` (red) rows.
+
+---
+
+## 3. ChimeraX Command-Line Reference
+
+```text
+mtgeom analyze #1 [ref #2] [sliceMode local_ptf|global_z] [selection core|full] [cgCutoff 1.1] [aaCutoff 0.8] [render true|false]
+```
+
+**Examples:**
+```text
+# Analyze active single structure or current trajectory frame
+mtgeom analyze #1
+
+# Compare deformed model #1 against reference model #2
+mtgeom analyze #1 ref #2 selection core sliceMode local_ptf
+
+# Jump to frame 2100 of a Martini trajectory and analyze with 1.1 nm cutoff
+coordset #1 2100
+mtgeom analyze #1 selection core cgCutoff 1.1
+```
+
+All 4 3D layers are grouped neatly under one replaceable parent model `mtgeom Overlay (<model name>)` in the ChimeraX Model Panel:
+- `#2.1 MT_Axis`
+- `#2.2 PF_Lines`
+- `#2.3 Interface_Links`
+- `#2.4 Reference_Overlay`
+
+---
+
+## 4. Offline `.cxc` / `.bild` Export (From CLI)
+
+Even without installing the plugin, running `mtgeom analyze ... --chimerax` from the terminal exports `MT_Axis.bild`, `PF_Lines.bild`, `Interface_Links.bild`, `Reference_Overlay.bild`, and `visualize.cxc` (pre-configured with `view_ring`, `view_seam`, and `view_max_sep` camera presets). Open `visualize.cxc` directly in ChimeraX.

@@ -1,0 +1,36 @@
+[build-system]
+requires = ["ChimeraX-BundleBuilder>=1.0"]
+build-backend = "chimerax.bundle_builder.cx_pep517"
+
+[project]
+name = "ChimeraX-mtgeom"
+version = "0.6.1"
+description = "Microtubule protofilament 3D geometry, integrity, and instability analysis (mtgeom v6.1)."
+authors = [{ name = "mtgeom developers" }]
+license = "MIT"
+dynamic = ["requires-python", "classifiers"]
+dependencies = [
+    "ChimeraX-Core~=1.6",
+    "ChimeraX-Atomic~=1.40",
+    "ChimeraX-BILD~=1.0",
+    "ChimeraX-UI~=1.0",
+]
+
+[tool.chimerax]
+pure = true
+min-session-version = 1
+max-session-version = 1
+categories = ["Structure Analysis"]
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
+
+[tool.chimerax.command."mtgeom analyze"]
+category = "Structure Analysis"
+synopsis = "Analyze microtubule protofilament 3D geometry and render 4-layer vector overlays"
+
+[tool.chimerax.tool."mtgeom"]
+category = "Structure Analysis"
+synopsis = "Interactive microtubule geometry & disassembly inspector (mtgeom v6.1)"
