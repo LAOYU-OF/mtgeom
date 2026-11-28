@@ -188,9 +188,9 @@ class MtgeomTool(ToolInstance):
             return False
 
     def _get_atomic_models(self):
-        from chimerax.atomic import AtomicStructure  # type: ignore
+        from chimerax.atomic import Structure  # type: ignore
 
-        return [m for m in self.session.models.list(type=AtomicStructure) if self._is_model_alive(m)]
+        return [m for m in self.session.models.list(type=Structure) if self._is_model_alive(m)]
 
     def _resolve_model(self, model_id):
         if model_id is None:
@@ -212,9 +212,9 @@ class MtgeomTool(ToolInstance):
             pass
 
     def _on_models_changed(self, _trigger_name, models):
-        from chimerax.atomic import AtomicStructure  # type: ignore
+        from chimerax.atomic import Structure  # type: ignore
 
-        if any(isinstance(m, AtomicStructure) for m in (models or ())):
+        if any(isinstance(m, Structure) for m in (models or ())):
             self._refresh_models()
 
     def _refresh_models(self):
@@ -299,7 +299,7 @@ class MtgeomTool(ToolInstance):
             self._refresh_models()
             model = self._resolve_model(self.model_combo.currentData())
         if model is None:
-            self.summary_label.setText("No AtomicStructure open. Open a microtubule PDB/CIF first.")
+            self.summary_label.setText("No microtubule Structure open. Open a PDB/CIF (or trajectory) first.")
             return
 
         ref_model = self._resolve_model(self.ref_combo.currentData())
