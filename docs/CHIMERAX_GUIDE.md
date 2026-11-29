@@ -55,7 +55,8 @@ Then open **`Tools → Structure Analysis → mtgeom`**.
    - **`Atoms`**: `core` (tubulin structured core $\alpha$ 1–430 / $\beta$ 1–426) or `full` (all backbone atoms).
    - **`Q Cutoff`**: Independent cutoffs for **`CG_BB` (`1.10 nm`)** and **`AA_CA` (`0.80 nm`)**; `mtgeom` automatically picks the cutoff matching the model's resolution.
    - **`Analyze Current Frame`**: Runs the full v6.1 engine on the currently displayed frame and replaces/updates the 4 grouped 3D layers cleanly without duplicating models.
-   - **`Live Trajectory Sync`**: Check this box while viewing a trajectory — scrubbing or playing the ChimeraX trajectory slider automatically updates the 3D vectors, summary card, and tables in real time.
+   - **`Live Trajectory Sync`**: Check this box while viewing a trajectory — hooks ChimeraX's native `'changes'` (`'active_coordset changed'`) trigger with Frame-1 reference caching so scrubbing or playing the trajectory slider updates the 3D vectors, summary card, and tables smoothly in real time.
+   - **`Export Full Trajectory (CSV + 6 Plots)...`**: Opens an export dialog (output folder, frame stride, reference window, auto-detected `continuous_timeline.tsv` / `frame_times.csv`, plot language `en`/`zh`, vector format `pdf`/`svg`) to analyze the entire open trajectory directly from ChimeraX memory and write all Layer 1–3 CSV/JSON tables, publication figures (`S1`, `S2`, `T1`, `T2`, `T3`), and offline `.cxc`/`.bild` scripts.
 
 2. **`3D Vector Layers & Views`**
    - **`MT_Axis`**: Blue central axis cylinder + plus-end cone arrow (+ golden whole-tube bending arrow when bent).
@@ -77,6 +78,7 @@ Then open **`Tools → Structure Analysis → mtgeom`**.
 
 ```text
 mtgeom analyze #1 [ref #2] [sliceMode local_ptf|global_z] [selection core|full] [cgCutoff 1.1] [aaCutoff 0.8] [render true|false]
+mtgeom export  #1 outDir "/path/to/out" [stride 10] [refWindow 0:2] [dtNs 0.1] [timeline "/path/timeline.tsv"] [lang en|zh] [vector pdf|svg]
 ```
 
 **Examples:**

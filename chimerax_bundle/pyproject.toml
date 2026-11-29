@@ -31,6 +31,10 @@ classifiers = [
 category = "Structure Analysis"
 synopsis = "Analyze microtubule protofilament 3D geometry and render 4-layer vector overlays"
 
+[tool.chimerax.command."mtgeom export"]
+category = "Structure Analysis"
+synopsis = "Export full trajectory or static CSV/JSON tables, publication figures, and ChimeraX scripts"
+
 [tool.chimerax.tool."mtgeom"]
 category = "Structure Analysis"
 synopsis = "Interactive microtubule geometry & disassembly inspector (mtgeom v6.1)"

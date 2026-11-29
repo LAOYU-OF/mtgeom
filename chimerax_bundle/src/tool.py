@@ -1,7 +1,16 @@
-"""Interactive ChimeraX 1.10 Side-Pane Inspector for `mtgeom` v6.1."""
+"""Interactive ChimeraX 1.10 Side-Pane Inspector for `mtgeom` v6.1.
+
+Features:
+- Automatic detection of both `AtomicStructure` and coarse-grained `Structure` (`atomic false`).
+- Cached `Live Trajectory Sync` hooked to ChimeraX's native `'changes'` trigger (`'active_coordset changed'`).
+- One-click `Export Full Trajectory (CSV + Plots)` dialog generating Layer 1-3 CSV/JSON + all figures.
+"""
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+import sys
 import numpy as np
 
 try:
@@ -22,18 +31,26 @@ class MtgeomTool(ToolInstance):
     def __init__(self, session, tool_name):
         super().__init__(session, tool_name)
         from chimerax.ui import MainToolWindow  # type: ignore
-        from Qt.QtCore import Qt  # type: ignore
+        from Qt.QtCore import Qt, QTimer  # type: ignore
         from Qt.QtGui import QColor  # type: ignore
         from Qt.QtWidgets import (  # type: ignore
+            QApplication,
             QCheckBox,
             QComboBox,
+            QDialog,
+            QDialogButtonBox,
             QDoubleSpinBox,
+            QFileDialog,
             QFormLayout,
             QGroupBox,
             QHBoxLayout,
             QHeaderView,
             QLabel,
+            QLineEdit,
+            QMessageBox,
+            QProgressDialog,
             QPushButton,
+            QSpinBox,
             QTableWidget,
             QTableWidgetItem,
             QTabWidget,
@@ -41,15 +58,33 @@ class MtgeomTool(ToolInstance):
             QWidget,
         )
 
-        self._QColor = QColor
-        self._QTableWidgetItem = QTableWidgetItem
         self._Qt = Qt
+        self._QTimer = QTimer
+        self._QColor = QColor
+        self._QApplication = QApplication
+        self._QTableWidgetItem = QTableWidgetItem
+        self._QDialog = QDialog
+        self._QDialogButtonBox = QDialogButtonBox
+        self._QFileDialog = QFileDialog
+        self._QFormLayout = QFormLayout
+        self._QHBoxLayout = QHBoxLayout
+        self._QLineEdit = QLineEdit
+        self._QMessageBox = QMessageBox
+        self._QProgressDialog = QProgressDialog
+        self._QPushButton = QPushButton
+        self._QSpinBox = QSpinBox
+        self._QDoubleSpinBox = QDoubleSpinBox
+        self._QComboBox = QComboBox
+        self._QCheckBox = QCheckBox
+
         self._layer_models = {}
         self._last_result = None
         self._coordset_handler = None
         self._watched_model = None
         self._add_models_handler = None
         self._remove_models_handler = None
+        self._sync_scheduled = False
+        self._sync_busy = False
 
         self.tool_window = MainToolWindow(self)
         parent = self.tool_window.ui_area
@@ -63,6 +98,7 @@ class MtgeomTool(ToolInstance):
 
         model_row = QHBoxLayout()
         self.model_combo = QComboBox()
+        self.model_combo.currentIndexChanged.connect(self._on_target_changed)
         refresh_btn = QPushButton("Refresh")
         refresh_btn.setMaximumWidth(70)
         refresh_btn.clicked.connect(self._refresh_models)
@@ -105,10 +141,19 @@ class MtgeomTool(ToolInstance):
         self.run_btn = QPushButton("Analyze Current Frame")
         self.run_btn.clicked.connect(self._on_run)
         self.live_cb = QCheckBox("Live Trajectory Sync")
+        self.live_cb.setToolTip("Automatically update 3D overlays and metrics when scrubbing/playing trajectory frames.")
         self.live_cb.toggled.connect(self._on_live_toggled)
         act_row.addWidget(self.run_btn, 1)
         act_row.addWidget(self.live_cb)
         form.addRow(act_row)
+
+        self.export_btn = QPushButton("Export Full Trajectory (CSV + 6 Plots)...")
+        self.export_btn.setToolTip(
+            "Analyze all frames of the open trajectory (or single structure) and export CSV/JSON tables, "
+            "publication PNG/PDF figures (S1/S2/T1/T2/T3), and ChimeraX .cxc/.bild scripts."
+        )
+        self.export_btn.clicked.connect(self._on_export_dialog)
+        form.addRow(self.export_btn)
 
         ctrl_box.setLayout(form)
         root.addWidget(ctrl_box)
@@ -217,6 +262,10 @@ class MtgeomTool(ToolInstance):
         if any(isinstance(m, Structure) for m in (models or ())):
             self._refresh_models()
 
+    def _on_target_changed(self, _idx: int):
+        if self.live_cb.isChecked():
+            self._on_live_toggled(True)
+
     def _refresh_models(self):
         prev_target_id = self.model_combo.currentData()
         prev_ref_id = self.ref_combo.currentData()
@@ -231,7 +280,7 @@ class MtgeomTool(ToolInstance):
             label = f"#{m.id_string} {m.name}"
             if getattr(m, "num_coordsets", 1) > 1:
                 label += f" [{m.num_coordsets} frames]"
-            # Store plain tuple `m.id` (never raw C++ AtomicStructure pointer) to prevent stale _c_pointer_ref errors
+            # Store plain tuple `m.id` (never raw C++ Structure pointer) to prevent stale _c_pointer_ref errors
             self.model_combo.addItem(label, tuple(m.id))
             self.ref_combo.addItem(label, tuple(m.id))
 
@@ -275,6 +324,30 @@ class MtgeomTool(ToolInstance):
                 pass
         self._watched_model = None
         self._coordset_handler = None
+        self._sync_scheduled = False
+
+    def _on_structure_changes(self, _trigger_name, change_info):
+        """Native ChimeraX 1.10 Structure `'changes'` handler matching `coordset_gui.py`."""
+        try:
+            _s, changes = change_info
+            reasons = changes.structure_reasons()
+        except Exception:
+            return
+        if "active_coordset changed" not in reasons:
+            return
+        if not self._sync_scheduled:
+            self._sync_scheduled = True
+            self._QTimer.singleShot(0, self._flush_live_sync)
+
+    def _flush_live_sync(self):
+        self._sync_scheduled = False
+        if self._sync_busy or not self.live_cb.isChecked():
+            return
+        self._sync_busy = True
+        try:
+            self._on_run()
+        finally:
+            self._sync_busy = False
 
     def _on_live_toggled(self, checked: bool):
         self._detach_coordset_handler()
@@ -282,14 +355,20 @@ class MtgeomTool(ToolInstance):
             return
         model = self._resolve_model(self.model_combo.currentData())
         if model is None:
+            self._refresh_models()
+            model = self._resolve_model(self.model_combo.currentData())
+        if model is None:
             return
         try:
+            # Official ChimeraX 1.10 Structure trigger for trajectory frame changes
             self._coordset_handler = model.triggers.add_handler(
-                "coordset changed", lambda _name, _data: self._on_run()
+                "changes", self._on_structure_changes
             )
             self._watched_model = model
+            # Immediately analyze & warm the Frame-1 reference cache
+            self._on_run()
         except Exception as exc:
-            self.session.logger.warning(f"[mtgeom] Could not attach coordset trigger: {exc}")
+            self.session.logger.warning(f"[mtgeom] Could not attach Live Trajectory Sync: {exc}")
 
     def _on_run(self):
         from .cmd import run_analysis_on_chimerax_model
@@ -314,6 +393,7 @@ class MtgeomTool(ToolInstance):
                 aa_cutoff=float(self.aa_spin.value()),
                 render=True,
                 show_ref_layer=self.layer_cbs["Reference_Overlay"].isChecked(),
+                use_cache=True,
             )
             self._last_result = res
             self._layer_models = layers
@@ -323,6 +403,198 @@ class MtgeomTool(ToolInstance):
         except Exception as exc:
             self.summary_label.setText(f"Error: {exc}")
             self.session.logger.error(f"[mtgeom] Analysis failed: {exc}")
+
+    def _on_export_dialog(self):
+        """Open export settings dialog and export full trajectory CSV/JSON + publication plots."""
+        from .cmd import export_chimerax_full_trajectory
+
+        model = self._resolve_model(self.model_combo.currentData())
+        if model is None:
+            self._refresh_models()
+            model = self._resolve_model(self.model_combo.currentData())
+        if model is None:
+            self._QMessageBox.warning(
+                self.tool_window.ui_area,
+                "mtgeom Export",
+                "No microtubule Structure is currently open.",
+            )
+            return
+
+        num_cs = int(getattr(model, "num_coordsets", 1))
+        src_file = getattr(model, "filename", None)
+        base_dir = Path(src_file).parent if src_file else Path.home()
+        default_out = base_dir / f"mtgeom_export_{Path(model.name).stem}"
+
+        # Auto-detect timeline file next to the structure if present
+        detected_tl = ""
+        for cand in ("continuous_timeline.tsv", "frame_times.csv", "timeline.tsv"):
+            p = base_dir / cand
+            if p.exists():
+                detected_tl = str(p)
+                break
+
+        dlg = self._QDialog(self.tool_window.ui_area)
+        dlg.setWindowTitle(f"Export Full Analysis — {model.name} ({num_cs} frame{'s' if num_cs > 1 else ''})")
+        dlg.setMinimumWidth(460)
+        form = self._QFormLayout(dlg)
+
+        out_row = self._QHBoxLayout()
+        out_edit = self._QLineEdit(str(default_out))
+        browse_out = self._QPushButton("Browse...")
+        browse_out.clicked.connect(
+            lambda: self._pick_dir(dlg, out_edit)
+        )
+        out_row.addWidget(out_edit, 1)
+        out_row.addWidget(browse_out)
+        form.addRow("Output Folder:", out_row)
+
+        stride_spin = self._QSpinBox()
+        stride_spin.setRange(1, max(1, num_cs))
+        default_stride = 1 if num_cs <= 60 else (5 if num_cs <= 300 else (10 if num_cs <= 1500 else 20))
+        stride_spin.setValue(default_stride)
+        stride_spin.setEnabled(num_cs > 1)
+        form.addRow("Frame Stride:", stride_spin)
+
+        rw_edit = self._QLineEdit("0.0:2.0" if num_cs > 1 else "")
+        rw_edit.setPlaceholderText("start:end in ns (e.g. 0.0:2.0, blank = auto first 20%)")
+        rw_edit.setEnabled(num_cs > 1)
+        form.addRow("Ref Window (ns):", rw_edit)
+
+        dt_spin = self._QDoubleSpinBox()
+        dt_spin.setDecimals(4)
+        dt_spin.setRange(0.0001, 100.0)
+        dt_spin.setValue(0.1)
+        dt_spin.setSuffix(" ns/frame")
+        dt_spin.setEnabled(num_cs > 1)
+        form.addRow("Fallback dt:", dt_spin)
+
+        tl_row = self._QHBoxLayout()
+        tl_edit = self._QLineEdit(detected_tl)
+        tl_edit.setPlaceholderText("Optional TSV/CSV frame timeline")
+        tl_edit.setEnabled(num_cs > 1)
+        browse_tl = self._QPushButton("Browse...")
+        browse_tl.setEnabled(num_cs > 1)
+        browse_tl.clicked.connect(lambda: self._pick_file(dlg, tl_edit))
+        tl_row.addWidget(tl_edit, 1)
+        tl_row.addWidget(browse_tl)
+        form.addRow("Timeline File:", tl_row)
+
+        lang_combo = self._QComboBox()
+        lang_combo.addItems(["en", "zh"])
+        form.addRow("Plot Language:", lang_combo)
+
+        vec_combo = self._QComboBox()
+        vec_combo.addItems(["pdf", "svg"])
+        form.addRow("Vector Format:", vec_combo)
+
+        cx_cb = self._QCheckBox("Also export offline ChimeraX .cxc / .bild scripts")
+        cx_cb.setChecked(True)
+        form.addRow(cx_cb)
+
+        buttons = self._QDialogButtonBox(
+            self._QDialogButtonBox.Ok | self._QDialogButtonBox.Cancel
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+
+        if dlg.exec() != self._QDialog.Accepted:
+            return
+
+        out_path = Path(out_edit.text().strip())
+        if not str(out_path):
+            return
+
+        ref_model = self._resolve_model(self.ref_combo.currentData())
+        rw_text = rw_edit.text().strip() or None
+        tl_text = tl_edit.text().strip() or None
+
+        prog = self._QProgressDialog("Running mtgeom v6.1 trajectory export...", "Cancel", 0, 100, self.tool_window.ui_area)
+        prog.setWindowTitle("mtgeom Export")
+        prog.setWindowModality(self._Qt.WindowModal)
+        prog.setMinimumDuration(0)
+        prog.setValue(0)
+        self._QApplication.processEvents()
+
+        def _cb(step: int, total: int, msg: str) -> bool:
+            pct = int(100 * step / max(1, total))
+            prog.setLabelText(msg)
+            prog.setValue(min(99, pct))
+            self._QApplication.processEvents()
+            return not prog.wasCanceled()
+
+        try:
+            res, files = export_chimerax_full_trajectory(
+                self.session,
+                model,
+                out_path,
+                ref_model=ref_model,
+                selection_mode=self.sel_combo.currentText(),
+                slice_mode=self.slice_combo.currentText(),
+                cg_cutoff=float(self.cg_spin.value()),
+                aa_cutoff=float(self.aa_spin.value()),
+                stride=int(stride_spin.value()),
+                ref_window=rw_text,
+                dt_ns_fallback=float(dt_spin.value()),
+                timeline_path=tl_text,
+                make_plots=True,
+                export_chimerax=cx_cb.isChecked(),
+                lang=lang_combo.currentText(),
+                vector_fmt=vec_combo.currentText(),
+                progress_cb=_cb,
+            )
+            prog.setValue(100)
+            prog.close()
+
+            n_fig = sum(1 for k in files if k.startswith("fig_"))
+            msg_box = self._QMessageBox(self.tool_window.ui_area)
+            msg_box.setIcon(self._QMessageBox.Information)
+            msg_box.setWindowTitle("mtgeom Export Complete")
+            msg_box.setText(
+                f"Exported {len(res.frame_results)} analyzed frame(s), "
+                f"{len(res.lateral_events)} significant lateral event(s), "
+                f"and {n_fig} figure file(s).\n\nOutput folder:\n{out_path}"
+            )
+            open_btn = msg_box.addButton("Open Output Folder", self._QMessageBox.ActionRole)
+            msg_box.addButton(self._QMessageBox.Ok)
+            msg_box.exec()
+            if msg_box.clickedButton() == open_btn:
+                self._open_folder(out_path)
+        except Exception as exc:
+            prog.close()
+            if "cancelled" not in str(exc).lower():
+                self._QMessageBox.critical(
+                    self.tool_window.ui_area,
+                    "mtgeom Export Failed",
+                    f"Export failed:\n{exc}",
+                )
+                self.session.logger.error(f"[mtgeom] Export failed: {exc}")
+
+    def _pick_dir(self, parent_dlg, line_edit):
+        chosen = self._QFileDialog.getExistingDirectory(parent_dlg, "Select Output Folder", line_edit.text())
+        if chosen:
+            line_edit.setText(chosen)
+
+    def _pick_file(self, parent_dlg, line_edit):
+        chosen, _ = self._QFileDialog.getOpenFileName(
+            parent_dlg, "Select Timeline TSV/CSV", line_edit.text(), "Timeline (*.tsv *.csv *.txt);;All Files (*)"
+        )
+        if chosen:
+            line_edit.setText(chosen)
+
+    @staticmethod
+    def _open_folder(path: Path):
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(path))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                import subprocess
+                subprocess.Popen(["open", str(path)])
+            else:
+                import subprocess
+                subprocess.Popen(["xdg-open", str(path)])
+        except Exception:
+            pass
 
     def _populate_ui(self, model, res):
         rep = res.topology.integrity_report
