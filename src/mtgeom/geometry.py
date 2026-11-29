@@ -112,9 +112,10 @@ def fit_ellipse_2d(xy: np.ndarray, ref_radius_nm: float) -> dict:
                 a_nm, b_nm = (float(max(r1, r2)), float(min(r1, r2)))
                 xc_nm = float(xc_n * scale + mean[0])
                 yc_nm = float(yc_n * scale + mean[1])
-                phi = float(0.5 * np.arctan2(B, A - C))
-                if r1 < r2:
-                    phi += 0.5 * np.pi
+                principal_values, principal_axes = np.linalg.eigh([[A, B / 2], [B / 2, C]])
+                # The conic coefficients can have either sign. The major axis has smaller absolute curvature.
+                major = principal_axes[:, np.argmin(np.abs(principal_values))]
+                phi = float(np.arctan2(major[1], major[0]))
                 ok = (a_nm / (b_nm + 1e-12)) < 5.0 and 0.3 * ref_radius_nm <= b_nm <= 3.0 * ref_radius_nm
 
     if not ok:
@@ -448,6 +449,19 @@ def decompose_opposite_pf_curvature(
     }
 
 
+def _slice_intersections(centroids_nm, topology, center, normal):
+    points = {}
+    for pf in topology.protofilaments:
+        for segment in pf.contiguous_segments:
+            if len(segment) < 2:
+                continue
+            hit = _intersect_polyline_with_plane(centroids_nm[segment], center, normal)
+            if hit is not None:
+                points[pf.pf_id] = hit
+                break
+    return points
+
+
 def _compute_cross_sections(
     centroids_nm: np.ndarray,
     topology: MicrotubuleTopology,
@@ -493,18 +507,10 @@ def _compute_cross_sections(
     raw_z_valid: list[float] = []
     for zq in z_stations:
         plane_o = origin + zq * axis_unit
-        inter_pts = []
-        for pf in topology.protofilaments:
-            for seg in pf.contiguous_segments:
-                if len(seg) < 2:
-                    continue
-                hit = _intersect_polyline_with_plane(centroids_nm[seg], plane_o, axis_unit)
-                if hit is not None:
-                    inter_pts.append(hit)
-                    break
+        inter_pts = _slice_intersections(centroids_nm, topology, plane_o, axis_unit)
         if len(inter_pts) < 4:
             continue
-        arr = np.asarray(inter_pts, dtype=np.float64)
+        arr = np.asarray(list(inter_pts.values()), dtype=np.float64)
         xy = np.column_stack([(arr - plane_o) @ e1, (arr - plane_o) @ e2])
         xc0, yc0, _, _ = robust_circle_fit_2d(xy)
         cov = _angular_coverage_deg(np.arctan2(xy[:, 1] - yc0, xy[:, 0] - xc0))
@@ -518,15 +524,7 @@ def _compute_cross_sections(
     if slice_mode == "global_z":
         for zq in z_stations:
             plane_o = origin + zq * axis_unit
-            inter_pts = []
-            for pf in topology.protofilaments:
-                for seg in pf.contiguous_segments:
-                    if len(seg) < 2:
-                        continue
-                    hit = _intersect_polyline_with_plane(centroids_nm[seg], plane_o, axis_unit)
-                    if hit is not None:
-                        inter_pts.append(hit)
-                        break
+            inter_pts = _slice_intersections(centroids_nm, topology, plane_o, axis_unit)
             slices_out.append(
                 _evaluate_single_slice(
                     inter_pts,
@@ -584,15 +582,7 @@ def _compute_cross_sections(
         tm = tangents[m]
         nm = N_frames[m]
         bm = B_frames[m]
-        inter_pts = []
-        for pf in topology.protofilaments:
-            for seg in pf.contiguous_segments:
-                if len(seg) < 2:
-                    continue
-                hit = _intersect_polyline_with_plane(centroids_nm[seg], cm, tm)
-                if hit is not None:
-                    inter_pts.append(hit)
-                    break
+        inter_pts = _slice_intersections(centroids_nm, topology, cm, tm)
         slices_out.append(
             _evaluate_single_slice(
                 inter_pts,
@@ -610,7 +600,7 @@ def _compute_cross_sections(
 
 
 def _evaluate_single_slice(
-    inter_pts: list[np.ndarray],
+    inter_pts: dict[int, np.ndarray],
     center_3d: np.ndarray,
     tangent_3d: np.ndarray,
     n_vec: np.ndarray,
@@ -622,6 +612,8 @@ def _evaluate_single_slice(
     centerline_fit_rmse_nm: Optional[float] = None,
 ) -> dict:
     """Evaluate 2D ellipse or partial-arc radius ratio on a single cross-section plane."""
+    offsets = np.asarray(list(inter_pts.values()), dtype=np.float64).reshape(-1, 3) - center_3d
+    xy = np.column_stack((offsets @ n_vec, offsets @ b_vec))
     base = {
         "s_nm": round(coord_s, 4),
         "slice_coordinate_mode": slice_mode,
@@ -629,6 +621,8 @@ def _evaluate_single_slice(
         "tangent_unit": [round(float(v), 5) for v in tangent_3d],
         "normal_unit": [round(float(v), 5) for v in tangent_3d],
         "n_points": len(inter_pts),
+        "pf_xy_nm": dict(zip(inter_pts, xy.tolist())),
+        "slice_basis": [n_vec.tolist(), b_vec.tolist()],
         "centerline_fit_rmse_nm": round(centerline_fit_rmse_nm, 4) if centerline_fit_rmse_nm is not None else None,
     }
     if len(inter_pts) < 4:
@@ -647,8 +641,6 @@ def _evaluate_single_slice(
         )
         return base
 
-    arr = np.asarray(inter_pts, dtype=np.float64)
-    xy = np.column_stack([(arr - center_3d) @ n_vec, (arr - center_3d) @ b_vec])
     xc, yc, r_arc, _ = robust_circle_fit_2d(xy)
     cov = _angular_coverage_deg(np.arctan2(xy[:, 1] - yc, xy[:, 0] - xc))
 
@@ -691,6 +683,8 @@ def _evaluate_single_slice(
             "azimuthal_coverage_deg": round(cov, 2),
             "a_nm": ell["a_nm"],
             "b_nm": ell["b_nm"],
+            "ellipse_center_xy_nm": [ell["xc_nm"], ell["yc_nm"]],
+            "ellipse_angle_deg": float(np.rad2deg(ell["phi_rad"])),
             "e_memet": e_val,
             "eta": eta_val,
             "flattening": ell["flattening"],
@@ -814,6 +808,7 @@ def evaluate_frame_geometry(
 
         # Group B: De-zig-zagged 2-monomer chord bending (deg/dimer) + tip angle + Menger curvature
         dimer_rad_bends: list[float] = []
+        dimer_bend_z: list[float] = []
         dimer_tan_bends: list[float] = []
         menger_curvatures: list[float] = []
         seg_rad_angles: list[float] = []
@@ -846,6 +841,7 @@ def evaluate_frame_geometry(
                     t1 = float(np.rad2deg(np.arctan2(np.dot(u1, e_phi), np.dot(u1, axis_unit))))
                     t2 = float(np.rad2deg(np.arctan2(np.dot(u2, e_phi), np.dot(u2, axis_unit))))
                     dimer_rad_bends.append(wrap_angle_deg(r2 - r1))
+                    dimer_bend_z.append(float((s_pts[k + 2] - origin) @ axis_unit))
                     dimer_tan_bends.append(wrap_angle_deg(t2 - t1))
 
         # Plus-end tip radial angle: prefer last 2-monomer chord if available, else last monomer step
@@ -895,6 +891,7 @@ def evaluate_frame_geometry(
                 "beta_dimer_rad_max_deg": max_dimer_rad,
                 "beta_dimer_tan_mean_deg": mean_dimer_tan,
                 "dimer_rad_bends_deg": dimer_rad_bends,
+                "dimer_bend_z_nm": dimer_bend_z,
                 "menger_kappa_mean_nm_inv": float(np.mean(menger_curvatures)) if menger_curvatures else float("nan"),
                 "radius_mean_nm": float(r_m.mean()),
                 "radius_plus_end_nm": float(r_m[-1]),
@@ -1004,6 +1001,7 @@ def evaluate_frame_geometry(
             pair_rows.append(
                 {
                     "axial_rank": p.axial_rank,
+                    "axial_position_nm": float((mid - origin) @ axis_unit),
                     "monomer_i": p.monomer_i,
                     "monomer_j": p.monomer_j,
                     "pair_type": p.pair_type,

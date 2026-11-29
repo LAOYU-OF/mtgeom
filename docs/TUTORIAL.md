@@ -163,7 +163,7 @@ Every run creates a clean three-layer hierarchy in `--out`:
 
 ### Layer 3 — Local Detail Tables
 - `per_pf.csv`: per-frame, per-protofilament tilt angles (`theta_rad_deg`, `theta_tan_deg`, `delta_theta_tan_deg`), tip flaring (`theta_tip_deg`), de-zig-zagged dimer bending (`beta_dimer_rad_mean_deg`, `beta_dimer_rad_max_deg`), curvature, and line RMSE.
-- `per_interface.csv`: per-frame, per-monomer-pair lateral distances (`d_perp_nm`, `d_3d_nm`, `d_phi_nm`, `d_r_nm`, `delta_d_perp_nm`), contact metrics (`Q_lat`, `Q_lat_hard`, `delta_Q_lat`, `Z_Q_lat`, `n_native_contacts`), state (`intact`/`warning`/`separated`/`open_boundary`), and calibration provenance.
+- `per_interface.csv` records the current axial position (`axial_position_nm`), lateral distances, contact metrics, state, and calibration provenance for every measured monomer pair.
 - `per_slice.csv`: per-frame, per-slice cross-sectional ellipse fits with `slice_coordinate_mode` (`local_ptf` or `global_z`), slice center, local tangent vector $\mathbf{T}(s)$, `a_nm`, `b_nm`, `e_memet`, `eta`.
 - `graph_components.csv`: detached fragment lifecycle history (component ID, onset/reattachment frames, size, monomer indices, classification as `monomer`/`dimer`/`oligomer`).
 
@@ -183,6 +183,8 @@ All figures follow strict visual conventions: white background, no top/right spi
 - **`T2` (Interface × Time Kymograph)**: Left = max $\Delta d_\perp(t)$, Right = min $Q_{\text{lat}}(t)$, plus a peak-gap sidebar bar chart — immediately pinpoints *which* interface cracked and *when*.
 - **`T3` (PF × Time Flaring Kymograph)**: Time-aligned with `T2` so you can see whether lateral cracking preceded or followed protofilament flaring.
 - **`C1` (Multi-Run Comparison)**: Overlaid global $Q_{\text{lat}}(t)$ and $\mathrm{RMSD}_{\text{ref}}(t)$ traces + final-window bar charts (`Sep. Pairs %`, `RMSD_ref`, `e_max`, `θ_tip max`).
+
+T2 and T3 use the physical timestamps supplied by the trajectory timeline. T2 reports the maximum distance change and minimum contact retention independently for each interface, so the extrema may refer to different axial pairs. S2 places each measurement along a shared axial coordinate and preserves missing sections. C1 uses the last 20% of the common physical time span by default. The Python API accepts `time_window_ns=(start, end)` to choose another common window. Bars show time-weighted means and within-run standard deviations. Unavailable values appear as `N/A`.
 
 ---
 
