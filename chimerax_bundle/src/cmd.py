@@ -517,10 +517,10 @@ def export_chimerax_full_trajectory(
         if np.isfinite(p["Q_lat"])
     ]
     ref_q_long = [
-        lb["Q_long"]
+        lp["Q_long"]
         for fr in frame_results[ref_start_idx:ref_end_idx]
-        for lb in fr.longitudinal_bonds
-        if lb["bond_kind"] == "inter_dimer" and np.isfinite(lb["Q_long"])
+        for lp in fr.longitudinal_metrics
+        if lp["kind"] == "inter-dimer" and np.isfinite(lp["Q_long"])
     ]
     if ref_q_lat:
         prof.reference_Q_mean = float(np.mean(ref_q_lat))
@@ -584,40 +584,37 @@ def export_chimerax_full_trajectory(
         min_persistence_ns=min_persistence_ns,
     )
 
-    # Longitudinal inter-dimer events
-    inter_keys: list[tuple[int, int, int]] = []
-    if frame_results:
-        for lb in frame_results[0].longitudinal_bonds:
-            if lb["bond_kind"] == "inter_dimer":
-                inter_keys.append((lb["pf_id"], lb["monomer_a"], lb["monomer_b"]))
-    long_ids = [f"PF{pf:02d}:{ma}-{mb}" for pf, ma, mb in inter_keys]
-    long_key_map = {k: r for r, k in enumerate(inter_keys)}
-    dd_long = np.full((len(long_ids), n_f), np.nan, dtype=np.float64)
-    q_long_mat = np.full((len(long_ids), n_f), np.nan, dtype=np.float64)
-    for fi, fr in enumerate(frame_results):
-        for lb in fr.longitudinal_bonds:
-            r = long_key_map.get((lb["pf_id"], lb["monomer_a"], lb["monomer_b"]))
-            if r is not None:
-                dd_long[r, fi] = lb["delta_d_ax_nm"]
-                q_long_mat[r, fi] = lb["Q_long"]
-
-    long_events, _long_diag, long_prov = detect_separation_events(
-        family="longitudinal_inter_dimer",
-        entity_ids=long_ids,
-        lattice_kinds=["inter_dimer"] * len(long_ids),
-        neighbor_map={},
-        delta_d_matrix=dd_long,
-        q_matrix=q_long_mat,
-        sep_pairs_matrix=None,
-        times_ns=times_sel,
-        ref_start_idx=ref_start_idx,
-        ref_end_idx=ref_end_idx,
-        delta_warn_nm=prof.long_warning_delta_nm,
-        delta_sep_nm=prof.long_sep_delta_nm,
-        q_sep=prof.long_Q_sep,
-        fdr_alpha=fdr_alpha,
-        min_persistence_ns=min_persistence_ns,
-    )
+    # Longitudinal inter-dimer events (exact match to pipeline.analyze_trajectory)
+    inter_lps = [lp for lp in topo.longitudinal_pairs if lp.kind == "inter-dimer"]
+    long_events = []
+    long_prov: dict = {"family": "longitudinal_inter_dimer", "n_total_tests": 0}
+    if inter_lps:
+        long_ids = [f"PF{lp.pf_id:02d}:{lp.monomer_minus}-{lp.monomer_plus}" for lp in inter_lps]
+        dd_long = np.full((len(inter_lps), n_f), np.nan, dtype=np.float64)
+        q_long_mat = np.full((len(inter_lps), n_f), np.nan, dtype=np.float64)
+        for fi, fr in enumerate(frame_results):
+            lp_map = {(lp["monomer_minus"], lp["monomer_plus"]): lp for lp in fr.longitudinal_metrics}
+            for ei, lp in enumerate(inter_lps):
+                rec = lp_map[(lp.monomer_minus, lp.monomer_plus)]
+                dd_long[ei, fi] = rec["delta_d_ax_nm"]
+                q_long_mat[ei, fi] = rec["Q_long"]
+        long_events, _long_diag, long_prov = detect_separation_events(
+            family="longitudinal_inter_dimer",
+            entity_ids=long_ids,
+            lattice_kinds=["inter-dimer"] * len(inter_lps),
+            neighbor_map={},
+            delta_d_matrix=dd_long,
+            q_matrix=q_long_mat,
+            sep_pairs_matrix=None,
+            times_ns=times_sel,
+            ref_start_idx=ref_start_idx,
+            ref_end_idx=ref_end_idx,
+            delta_warn_nm=prof.long_warning_delta_nm,
+            delta_sep_nm=prof.long_sep_delta_nm,
+            q_sep=prof.long_Q_sep,
+            fdr_alpha=fdr_alpha,
+            min_persistence_ns=min_persistence_ns,
+        )
 
     if progress_cb is not None:
         progress_cb(n_steps, n_steps, "Writing CSV/JSON tables and generating publication plots...")
@@ -630,11 +627,11 @@ def export_chimerax_full_trajectory(
         contact_profile=prof,
         frame_results=frame_results,
         graph_results=graph_results,
-        fragment_lifecycle=graph_analyzer.lifecycle_records(),
         lateral_events=lat_events,
         longitudinal_events=long_events,
         ref_window_diagnostics=ref_diag,
-        testing_family_provenance={"lateral": lat_prov, "longitudinal": long_prov},
+        event_provenance={"lateral": lat_prov, "longitudinal": long_prov},
+        unit_provenance_traj=state.template_struct.unit_provenance.to_dict(),
     )
     res.summary_dict = _compose_summary(res)
     files = write_outputs(
