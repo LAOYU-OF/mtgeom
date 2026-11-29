@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from mtgeom.baselines import build_user_reference_baseline, default_contact_profile
+from mtgeom.chimerax_export import protofilament_labels
 from mtgeom.events import detect_separation_events
 from mtgeom.geometry import evaluate_frame_geometry
 from mtgeom.graph import DynamicConnectivityAnalyzer, GraphEdge
@@ -321,7 +322,19 @@ def test_end_to_end_user_ref_plots_and_chimerax(tmp_path: Path):
     assert res.contact_profile.contact_definition == "CG_BB"
     assert Path(res.output_files["fig_S1_ring_map_png"]).exists()
     assert Path(res.output_files["fig_S2_axial_heatmap_pdf"]).exists()
-    assert Path(res.output_files["chimerax_cxc"]).exists()
+    cxc = Path(res.output_files["chimerax_cxc"]).read_text(encoding="utf-8")
+    frame = res.frame_results[0]
+    labels = list(protofilament_labels(frame, res.topology))
+    assert {pf_id for pf_id, *_ in labels} == set(range(1, 14))
+    seam = next(
+        interface for interface in res.topology.interfaces
+        if interface.interface_id == res.topology.integrity_report.seam_interface_id
+    )
+    assert {pf_id for pf_id, _, _, is_seam in labels if is_seam} == {seam.pf_i, seam.pf_j}
+    for pf_id, anchor, label, _ in labels:
+        tip = next(pm["plus_end_nm"] for pm in frame.pf_metrics if pm["pf_id"] == pf_id)
+        assert (anchor - 10 * np.asarray(tip)) @ np.asarray(frame.axis_unit) == pytest.approx(20.0)
+        assert f'text "{label}"' in cxc
 
     # Trajectory test with DCD explicit unit + all 5 trajectory plots
     s0 = load_structure(p_ref)

@@ -1,6 +1,6 @@
 # UCSF ChimeraX Plugin Guide (`ChimeraX-mtgeom`)
 
-`ChimeraX-mtgeom` brings the full `mtgeom` v6.1 numerical engine directly into **UCSF ChimeraX (1.6+ / 1.10)** with an interactive side-pane GUI, live trajectory scrubbing sync, a native `mtgeom analyze` command, and 4 toggleable 3D vector overlay layers.
+`ChimeraX-mtgeom` brings the full `mtgeom` v6.1 numerical engine directly into **UCSF ChimeraX (1.6+ / 1.10)** with an interactive side-pane GUI, live trajectory scrubbing sync, a native `mtgeom analyze` command, and five toggleable 3D layers.
 
 ---
 
@@ -54,13 +54,14 @@ Then open **`Tools → Structure Analysis → mtgeom`**.
    - **`Slice`**: `local_ptf` (default, orthogonal to smooth local centerline — bend-safe) or `global_z`.
    - **`Atoms`**: `core` (tubulin structured core $\alpha$ 1–430 / $\beta$ 1–426) or `full` (all backbone atoms).
    - **`Q Cutoff`**: Independent cutoffs for **`CG_BB` (`1.10 nm`)** and **`AA_CA` (`0.80 nm`)**; `mtgeom` automatically picks the cutoff matching the model's resolution.
-   - **`Analyze Current Frame`**: Runs the full v6.1 engine on the currently displayed frame and replaces/updates the 4 grouped 3D layers cleanly without duplicating models.
+   - Click **`Analyze Current Frame`** to run the v6.1 engine on the displayed frame and update the five 3D layers attached to the target model.
    - **`Live Trajectory Sync`**: Check this box while viewing a trajectory — hooks ChimeraX's native `'changes'` (`'active_coordset changed'`) trigger with Frame-1 reference caching so scrubbing or playing the trajectory slider updates the 3D vectors, summary card, and tables smoothly in real time.
    - **`Export Full Trajectory (CSV + 6 Plots)...`**: Opens an export dialog (output folder, frame stride, reference window, auto-detected `continuous_timeline.tsv` / `frame_times.csv`, plot language `en`/`zh`, vector format `pdf`/`svg`) to analyze the entire open trajectory directly from ChimeraX memory and write all Layer 1–3 CSV/JSON tables, publication figures (`S1`, `S2`, `T1`, `T2`, `T3`), and offline `.cxc`/`.bild` scripts.
 
 2. **`3D Vector Layers & Views`**
    - **`MT_Axis`**: Blue central axis cylinder + plus-end cone arrow (+ golden whole-tube bending arrow when bent).
    - **`PF_Lines`**: Fitted protofilament lines color-coded by radial tilt (`Blue` = inward collapse, `Gray` = straight, `Red` = outward flaring).
+   - The **`PF_Labels`** layer displays `PF01`–`PF13` on a complete 13-PF microtubule. Labels sit just beyond each plus end and use the same IDs as the table and CSV export. A gold ★ marks each side of the detected seam. Click `End-on Ring` to look down the tube axis. Use the checkbox to hide or show labels. To hide the atoms of structure #1 while keeping its child layers visible, use `hide #!1 atoms`.
    - **`Interface_Links`**: Connects exact 3D monomer centroids **only** for `warning` (amber) and `separated` (thick red) lateral pairs; intact interfaces stay hidden to keep the 3D scene uncluttered.
    - **`Reference_Overlay`**: Gray reference radius rings at minus/plus ends (hidden by default; check to visually compare flattening or radial shrinkage).
    - Quick camera buttons: `End-on Ring`, `Side / Seam`, and `Reset View`.
@@ -94,14 +95,10 @@ coordset #1 2100
 mtgeom analyze #1 selection core cgCutoff 1.1
 ```
 
-All 4 3D layers are grouped neatly under one replaceable parent model `mtgeom Overlay (<model name>)` in the ChimeraX Model Panel:
-- `#2.1 MT_Axis`
-- `#2.2 PF_Lines`
-- `#2.3 Interface_Links`
-- `#2.4 Reference_Overlay`
+The target model contains an `mtgeom Overlay (<model name>)` group in the ChimeraX Model Panel. Expand it to toggle `MT_Axis`, `PF_Lines`, `Interface_Links`, `Reference_Overlay`, or `PF_Labels`.
 
 ---
 
 ## 4. Offline `.cxc` / `.bild` Export (From CLI)
 
-Even without installing the plugin, running `mtgeom analyze ... --chimerax` from the terminal exports `MT_Axis.bild`, `PF_Lines.bild`, `Interface_Links.bild`, `Reference_Overlay.bild`, and `visualize.cxc` (pre-configured with `view_ring`, `view_seam`, and `view_max_sep` camera presets). Open `visualize.cxc` directly in ChimeraX.
+Running `mtgeom analyze ... --chimerax` from the terminal exports `MT_Axis.bild`, `PF_Lines.bild`, `Interface_Links.bild`, `Reference_Overlay.bild`, and `visualize.cxc`. Open `visualize.cxc` in an empty ChimeraX session to load the layers, native `PF_Labels`, and the `view_ring`, `view_seam`, and `view_max_sep` presets. ChimeraX can open these exports without the mtgeom plugin. For trajectory exports, keep `overlay_frame.dcd` beside the script. It applies the last analyzed coordinates to the source topology before ChimeraX draws the overlays.

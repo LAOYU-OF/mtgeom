@@ -114,8 +114,9 @@ def check_reference_window_stationarity(
         dt_ref = dt_global
     dt_ns = dt_global
 
-    if n_ref < 6:
+    if n_ref < 6 or series_matrix.shape[0] == 0:
         warnings_list.append(
+            "No interfaces to test." if series_matrix.shape[0] == 0 else
             f"Reference window has only {n_ref} frames (< 6); statistical variance and tau_corr estimates have low power."
         )
         return ReferenceWindowDiagnostics(

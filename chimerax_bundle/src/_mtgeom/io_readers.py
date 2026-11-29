@@ -7,7 +7,7 @@ All returned coordinates are converted into internal nanometers (nm) strictly vi
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import gzip
 from pathlib import Path
 import struct
@@ -62,6 +62,54 @@ class StructureTopology:
     box_nm: Optional[np.ndarray] = None  # optional orthorhombic box [Lx, Ly, Lz] in nm
     selection_mode: str = "full"
     selection_details: dict = field(default_factory=dict)
+
+
+def reference_for_target(target: StructureTopology, reference: StructureTopology) -> StructureTopology:
+    """Map reference backbone coordinates to target indices using stable monomer and residue IDs."""
+    if reference.resolution != target.resolution or reference.backbone_atom_name != target.backbone_atom_name:
+        raise ValueError("Reference and target must have the same backbone resolution.")
+    if len(reference.monomers) != len(target.monomers):
+        raise ValueError(
+            f"Reference monomer count ({len(reference.monomers)}) does not match target ({len(target.monomers)})."
+        )
+
+    def residues(monomer):
+        return list(zip(monomer.resids.tolist(), monomer.resnames))
+
+    def identity(monomer, structure):
+        label = monomer.chain_id if structure.unit_provenance.input_format == "gro" else monomer.segid or monomer.chain_id
+        return label, tuple(sorted(residues(monomer)))
+
+    source = Path(target.source_path)
+    shared_file = source.is_file() and source.resolve() == Path(reference.source_path).resolve()
+    target_keys = [identity(m, target) for m in target.monomers]
+    ref_keys = [identity(m, reference) for m in reference.monomers]
+    if shared_file and ref_keys == target_keys:
+        ordered_ref = reference.monomers
+    else:
+        if len(set(target_keys)) != len(target_keys) or len(set(ref_keys)) != len(ref_keys):
+            raise ValueError("Ambiguous reference monomer IDs. Assign unique chain/segment IDs to both structures.")
+        by_id = dict(zip(ref_keys, reference.monomers))
+        if set(target_keys) != set(by_id):
+            raise ValueError("Reference and target monomer IDs or backbone residues do not match.")
+        ordered_ref = [by_id[key] for key in target_keys]
+
+    coords = np.zeros_like(target.coords_nm)
+    monomers = []
+    for target_m, ref_m in zip(target.monomers, ordered_ref):
+        target_rows, ref_rows = residues(target_m), residues(ref_m)
+        if shared_file and target_rows == ref_rows:
+            order = np.arange(len(target_rows))
+        else:
+            by_residue = {residue: i for i, residue in enumerate(ref_rows)}
+            if len(by_residue) != len(ref_rows) or len(set(target_rows)) != len(target_rows):
+                raise ValueError(f"Ambiguous backbone residue IDs in reference monomer {ref_m.label}.")
+            order = np.asarray([by_residue[row] for row in target_rows], dtype=np.int64)
+        coords[target_m.atom_indices] = reference.coords_nm[ref_m.atom_indices[order]]
+        monomers.append(replace(ref_m, monomer_idx=target_m.monomer_idx, atom_indices=target_m.atom_indices,
+                                resids=target_m.resids, resnames=target_m.resnames,
+                                selected_mask=ref_m.selected_mask[order]))
+    return replace(reference, n_atoms=target.n_atoms, coords_nm=coords, monomers=monomers)
 
 
 def _open_text(path: Path):
@@ -554,24 +602,27 @@ class DCDTrajectoryReader:
             frame_idx += self.n_frames
         if not (0 <= frame_idx < self.n_frames):
             raise IndexError(f"Frame index {frame_idx} out of range [0, {self.n_frames}).")
-        pos = self.data_offset + frame_idx * self.frame_bytes
         with self.path.open("rb") as fh:
-            fh.seek(pos)
-            if self.has_unit_cell:
-                fh.seek(56, 1)
-            out = np.empty((self.n_atoms, 3), dtype=np.float64)
-            rec_expected = self.n_atoms * 4
-            for axis in range(3):
-                r1 = struct.unpack("<i", fh.read(4))[0]
-                if r1 != rec_expected:
-                    raise ValueError(
-                        f"Frame {frame_idx} axis {axis} byte count mismatch ({r1} != {rec_expected})."
-                    )
-                arr = np.frombuffer(fh.read(rec_expected), dtype="<f4")
-                r2 = struct.unpack("<i", fh.read(4))[0]
-                if r2 != rec_expected:
-                    raise ValueError(f"Frame {frame_idx} axis {axis} trailing record mismatch.")
-                out[:, axis] = arr
+            return self._read_frame(fh, frame_idx)
+
+    def _read_frame(self, fh, frame_idx: int) -> np.ndarray:
+        if not 0 <= frame_idx < self.n_frames:
+            raise IndexError(f"Frame index {frame_idx} out of range [0, {self.n_frames}).")
+        fh.seek(self.data_offset + frame_idx * self.frame_bytes)
+        out = np.empty((self.n_atoms, 3), dtype=np.float64)
+        if self.has_unit_cell:
+            marker = struct.pack("<i", 48)
+            if fh.read(4) != marker or len(fh.read(48)) != 48 or fh.read(4) != marker:
+                raise ValueError(f"Frame {frame_idx} has an invalid DCD unit-cell record.")
+        size = self.n_atoms * 4
+        marker = struct.pack("<i", size)
+        for axis in range(3):
+            if fh.read(4) != marker:
+                raise ValueError(f"Frame {frame_idx} axis {axis} byte count mismatch (expected {size}).")
+            data = fh.read(size)
+            if len(data) != size or fh.read(4) != marker:
+                raise ValueError(f"Frame {frame_idx} axis {axis} incomplete or invalid DCD record.")
+            out[:, axis] = np.frombuffer(data, dtype="<f4")
         return self.unit_provenance.to_nm(out)
 
     def iter_frames_nm(
@@ -589,32 +640,20 @@ class DCDTrajectoryReader:
             end = self.n_frames if stop is None else min(stop, self.n_frames)
             indices = list(range(start, end, max(1, stride)))
         with self.path.open("rb") as fh:
-            rec_expected = self.n_atoms * 4
             for fi in indices:
-                pos = self.data_offset + fi * self.frame_bytes
-                fh.seek(pos)
-                if self.has_unit_cell:
-                    fh.seek(56, 1)
-                out = np.empty((self.n_atoms, 3), dtype=np.float64)
-                for axis in range(3):
-                    fh.seek(4, 1)
-                    out[:, axis] = np.frombuffer(fh.read(rec_expected), dtype="<f4")
-                    fh.seek(4, 1)
-                yield fi, self.unit_provenance.to_nm(out)
+                yield fi, self._read_frame(fh, fi)
 
 
-def load_timeline_ns(path: str | Path) -> Optional[np.ndarray]:
-    """Load optional per-frame timestamps in ns from project TSV/CSV tables."""
+def load_timeline_ns(path: str | Path, n_frames: Optional[int] = None) -> np.ndarray:
+    """Load a complete, ordered per-frame timeline in ns from a TSV/CSV."""
     p = Path(path)
-    if not p.exists():
-        return None
     delim = "\t" if p.suffix.lower() == ".tsv" else ","
     times_ns: list[float] = []
-    with p.open("r", encoding="utf-8", errors="replace") as fh:
+    with p.open("r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh, delimiter=delim)
         if not reader.fieldnames:
-            return None
-        fields = [f.strip() for f in reader.fieldnames]
+            raise ValueError(f"Timeline {p} has no header.")
+        reader.fieldnames = fields = [f.strip() for f in reader.fieldnames]
         col = None
         scale = 1.0
         for candidate, sc in (
@@ -628,13 +667,46 @@ def load_timeline_ns(path: str | Path) -> Optional[np.ndarray]:
                 scale = sc
                 break
         if col is None:
-            return None
-        for row in reader:
+            raise ValueError(f"Timeline {p} needs a time_ns or time_ps column.")
+        frame_col = next((key for key in ("frame", "frame_idx") if key in fields), None)
+        start_frame = None
+        for i, row in enumerate(reader):
             try:
                 times_ns.append(float(row[col]) * scale)
+                frame = int(row[frame_col]) if frame_col else None
             except (TypeError, ValueError):
-                return None
-    return np.array(times_ns, dtype=np.float64) if times_ns else None
+                raise ValueError(f"Invalid timestamp or frame index in {p}, line {reader.line_num}.") from None
+            if frame is not None:
+                if start_frame is None:
+                    start_frame = frame
+                if start_frame not in (0, 1) or frame != start_frame + i:
+                    raise ValueError(f"Timeline {p} must list consecutive frames starting at 0 or 1.")
+    times = np.asarray(times_ns, dtype=np.float64)
+    if n_frames is not None and len(times) != n_frames:
+        raise ValueError(f"Timeline {p} has {len(times)} rows for {n_frames} trajectory frames.")
+    if len(times) == 0 or not np.all(np.isfinite(times)) or np.any(np.diff(times) <= 0):
+        raise ValueError(f"Timeline {p} must contain finite, strictly increasing timestamps.")
+    return times
+
+
+def write_dcd(path: str | Path, frames_coords: Sequence[np.ndarray]) -> Path:
+    """Write CHARMM DCD coordinates without a unit cell."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    n_frames, n_atoms = len(frames_coords), len(frames_coords[0])
+    hdr = b"CORD" + struct.pack("<20i", n_frames, 0, 1, n_frames, *([0] * 16))
+    title = struct.pack("<i", 1) + b"mtgeom coordinates".ljust(80, b" ")
+    marker = struct.pack("<i", n_atoms * 4)
+    with p.open("wb") as fh:
+        fh.write(struct.pack("<i", len(hdr)) + hdr + struct.pack("<i", len(hdr)))
+        fh.write(struct.pack("<i", len(title)) + title + struct.pack("<i", len(title)))
+        fh.write(struct.pack("<3i", 4, n_atoms, 4))
+        for coords in frames_coords:
+            for values in np.asarray(coords, dtype="<f4").T:
+                fh.write(marker)
+                fh.write(values.tobytes())
+                fh.write(marker)
+    return p
 
 
 def open_trajectory(

@@ -29,6 +29,7 @@ from .io_readers import (
     load_structure,
     load_timeline_ns,
     open_trajectory,
+    reference_for_target,
 )
 from .topology import MicrotubuleTopology, analyze_stage0_topology, compute_monomer_centroids
 
@@ -67,6 +68,18 @@ class AnalysisResult:
     unit_provenance_traj: Optional[dict] = None
     summary_dict: dict = field(default_factory=dict)
     output_files: dict[str, str] = field(default_factory=dict)
+    final_coords_nm: Optional[np.ndarray] = None
+
+
+def trajectory_graph_results(structure, topology, frame_results, diagnostics):
+    graph_persistence = max(1, int(np.ceil(diagnostics.persistence_gate_ns / max(diagnostics.dt_ns, 1e-6))))
+    analyzer = DynamicConnectivityAnalyzer(
+        len(structure.monomers),
+        [m.subunit_type for m in structure.monomers],
+        core_anchor_nodes=core_anchor_from_topology(topology),
+        min_persistence_frames=graph_persistence,
+    )
+    return [analyzer.evaluate_frame(fr, apply_persistence=True) for fr in frame_results]
 
 
 def _build_interface_neighbors(topology: MicrotubuleTopology) -> dict[str, list[str]]:
@@ -433,10 +446,7 @@ def analyze_static(
             core_alpha_range=core_alpha_range,
             core_beta_range=core_beta_range,
         )
-        if len(ref_struct.monomers) != len(struct.monomers):
-            raise ValueError(
-                f"Reference monomer count ({len(ref_struct.monomers)}) does not match target ({len(struct.monomers)})."
-            )
+        ref_struct = reference_for_target(struct, ref_struct)
         ref_centroids = compute_monomer_centroids(ref_struct)
         sub_types = [m.subunit_type for m in ref_struct.monomers]
         topo = analyze_stage0_topology(ref_centroids, sub_types)
@@ -568,6 +578,7 @@ def analyze_trajectory(
             core_alpha_range=core_alpha_range,
             core_beta_range=core_beta_range,
         )
+        ref_struct = reference_for_target(struct, ref_struct)
         ref_coords_nm = ref_struct.coords_nm
         ref_centroids = compute_monomer_centroids(ref_struct)
         topo = analyze_stage0_topology(ref_centroids, [m.subunit_type for m in ref_struct.monomers])
@@ -591,14 +602,16 @@ def analyze_trajectory(
         contact_bank = build_native_contact_bank(struct, topo, prof, ref_coords_nm=ref_coords_nm)
 
     # Optional external timeline table
-    timeline_arr = load_timeline_ns(timeline_path) if timeline_path is not None else None
+    timeline_arr = load_timeline_ns(timeline_path, reader.n_frames) if timeline_path is not None else None
+    if timeline_arr is None and (not np.isfinite(dt_ns_fallback) or dt_ns_fallback <= 0):
+        raise ValueError("The frame interval must be finite and positive when no timeline is supplied.")
 
     frame_results: list[FrameGeometryResult] = []
     times_list: list[float] = []
     for fi, coords_nm in reader.iter_frames_nm(
         start=start, stop=stop, stride=stride, frame_indices=frame_indices
     ):
-        if timeline_arr is not None and fi < len(timeline_arr):
+        if timeline_arr is not None:
             t_ns = float(timeline_arr[fi])
         else:
             t_ns = float(fi * dt_ns_fallback)
@@ -618,6 +631,11 @@ def analyze_trajectory(
         frame_results.append(fr)
         times_list.append(t_ns)
 
+    if not frame_results:
+        raise ValueError(
+            f"No trajectory frames selected from {reader.n_frames} frames "
+            f"(start={start}, stop={stop}, stride={stride})."
+        )
     times_ns = np.asarray(times_list, dtype=np.float64)
     ref_s, ref_e, ref_warn = _parse_ref_window(ref_window, times_ns)
 
@@ -729,15 +747,7 @@ def analyze_trajectory(
         )
 
     # Dynamic connectivity graph G(t) with persistence matching event gate
-    dt_ns = ref_diag.dt_ns
-    graph_pers_frames = max(1, int(np.ceil(ref_diag.persistence_gate_ns / max(dt_ns, 1e-6))))
-    graph_engine = DynamicConnectivityAnalyzer(
-        len(struct.monomers),
-        sub_types,
-        core_anchor_nodes=core_anchor_from_topology(topo),
-        min_persistence_frames=graph_pers_frames,
-    )
-    graph_results = [graph_engine.evaluate_frame(fr, apply_persistence=True) for fr in frame_results]
+    graph_results = trajectory_graph_results(struct, topo, frame_results, ref_diag)
 
     res = AnalysisResult(
         mode="trajectory",
@@ -752,6 +762,7 @@ def analyze_trajectory(
         ref_window_diagnostics=ref_diag,
         event_provenance={"lateral": lat_prov, "longitudinal": long_prov},
         unit_provenance_traj=reader.unit_provenance.to_dict(),
+        final_coords_nm=coords_nm,
     )
     res.summary_dict = _compose_summary(res)
     if out_dir is not None:

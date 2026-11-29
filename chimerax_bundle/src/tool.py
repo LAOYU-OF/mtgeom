@@ -43,6 +43,7 @@ class MtgeomTool(ToolInstance):
             QFileDialog,
             QFormLayout,
             QGroupBox,
+            QGridLayout,
             QHBoxLayout,
             QHeaderView,
             QLabel,
@@ -161,20 +162,21 @@ class MtgeomTool(ToolInstance):
         # --- 3D Layers & Camera Presets ---
         vis_box = QGroupBox("3D Vector Layers && Views")
         vis_v = QVBoxLayout()
-        cb_row = QHBoxLayout()
+        layer_grid = QGridLayout()
         self.layer_cbs = {}
-        for lname, default_on in (
+        for idx, (lname, default_on) in enumerate((
             ("MT_Axis", True),
             ("PF_Lines", True),
+            ("PF_Labels", True),
             ("Interface_Links", True),
             ("Reference_Overlay", False),
-        ):
+        )):
             cb = QCheckBox(lname)
             cb.setChecked(default_on)
             cb.toggled.connect(lambda checked, name=lname: self._toggle_layer(name, checked))
             self.layer_cbs[lname] = cb
-            cb_row.addWidget(cb)
-        vis_v.addLayout(cb_row)
+            layer_grid.addWidget(cb, idx // 3, idx % 3)
+        vis_v.addLayout(layer_grid)
 
         cam_row = QHBoxLayout()
         btn_ring = QPushButton("End-on Ring")
@@ -234,8 +236,12 @@ class MtgeomTool(ToolInstance):
 
     def _get_atomic_models(self):
         from chimerax.atomic import Structure  # type: ignore
+        from chimerax.markers import MarkerSet  # type: ignore
 
-        return [m for m in self.session.models.list(type=Structure) if self._is_model_alive(m)]
+        return [
+            m for m in self.session.models.list(type=Structure)
+            if self._is_model_alive(m) and not isinstance(m, MarkerSet)
+        ]
 
     def _resolve_model(self, model_id):
         if model_id is None:
@@ -258,8 +264,9 @@ class MtgeomTool(ToolInstance):
 
     def _on_models_changed(self, _trigger_name, models):
         from chimerax.atomic import Structure  # type: ignore
+        from chimerax.markers import MarkerSet  # type: ignore
 
-        if any(isinstance(m, Structure) for m in (models or ())):
+        if any(isinstance(m, Structure) and not isinstance(m, MarkerSet) for m in (models or ())):
             self._refresh_models()
 
     def _on_target_changed(self, _idx: int):
@@ -311,6 +318,16 @@ class MtgeomTool(ToolInstance):
         if mode == "fit":
             run(self.session, "view")
         elif mode == "ring":
+            from chimerax.geometry import orthonormal_frame  # type: ignore
+
+            labels = self._layer_models.get("PF_Labels")
+            if self._last_result is not None and self._is_model_alive(labels):
+                axis = self._last_result.frame_results[-1].axis_unit
+                view = self.session.main_view
+                view.camera.position = orthonormal_frame(
+                    labels.scene_position.transform_vector(axis),
+                    origin=view.camera.position.origin(),
+                )
             run(self.session, "view")
         elif mode == "side":
             run(self.session, "turn x 90; view")
@@ -597,6 +614,8 @@ class MtgeomTool(ToolInstance):
             pass
 
     def _populate_ui(self, model, res):
+        from .cmd import format_metric
+
         rep = res.topology.integrity_report
         fr = res.frame_results[0]
         sc = res.summary_dict["summary_card_final"]
@@ -612,9 +631,10 @@ class MtgeomTool(ToolInstance):
             f"Topology: <b>{rep.topology_class}</b> ({rep.n_monomers_total} mon, {rep.n_protofilaments} PFs) | "
             f"Seam: <b>{rep.seam_interface_id}</b><br>"
             f"R = <b>{sc['radius_mean_nm']:.2f} nm</b> (Ref {res.user_baseline.radius_nm:.2f}) | "
-            f"e_max = <b>{sc['e_memet_max']:.3f}</b> | η_max = <b>{sc['eta_max']:.2f}</b> | "
+            f"e_max = <b>{format_metric(sc['e_memet_max'], '.3f')}</b> | "
+            f"η_max = <b>{format_metric(sc['eta_max'], '.2f')}</b> | "
             f"R_bend = <b>{bend_txt}</b><br>"
-            f"Q_lat = <b>{q_txt}</b> | F_sep = <b>{sc['F_lat_sep']*100:.1f}%</b> | "
+            f"Q_lat = <b>{q_txt}</b> | F_sep = <b>{format_metric(sc['F_lat_sep'], '.1%')}</b> | "
             f"RMSD_ref = <b>{rmsd_txt}</b> | "
             f"N_det = <b>{sc['N_detached']}</b> (abn={sc['N_lattice_attached_abnormal']})"
         )

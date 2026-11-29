@@ -98,12 +98,12 @@ mtgeom analyze continuous_view.pdb \
 ```
 
 ### Key Trajectory Options
-- `--timeline continuous_timeline.tsv`: optional tab/comma-separated file providing physical frame times (`ns` or `ps`). Supports non-uniform equilibration + production output intervals. If omitted, uses `--dt-ns` (default `0.1 ns`).
+- Use `--timeline continuous_timeline.tsv` for physical frame times. Supply one finite, increasing timestamp per source frame, including skipped frames. TSV and CSV support `time_ns` and `time_ps`. Without a timeline, `--dt-ns` sets a constant interval (default `0.1 ns`).
 - `--ref-window START:END`: equilibrium reference time window in `ns` (e.g., `0:5`). Used to:
   1. Calibrate the system's equilibrium native contact distribution ($\mu_{Q,\text{ref}}, \sigma_{Q,\text{ref}}$) for standardized $Z_Q(t)$;
   2. Check stationarity/drift (warns automatically if cracking already occurred inside the reference window);
   3. Estimate integrated autocorrelation time $\tau_{\text{corr}}$ and block-averaging block size for statistically valid BH-FDR/BY event detection.
-- `--axis-mode anchored` (default): anchors the cylindrical coordinate system to the reference frame's stable lattice orientation so rigid-body drift does not corrupt angles.
+- The default `--axis-mode anchored` follows the best-fit rigid motion of the matched monomer centroids. Tilt and spacing are measured in the carried reference axes while overlays stay in the current structure's coordinates.
 - `--min-persistence-ns 1.0`: minimum physical duration for a persistent separation event; effective gate is $\max(\text{min\_persistence\_ns}, 3\tau_{\text{corr}})$.
 
 ---
@@ -169,7 +169,7 @@ Every run creates a clean three-layer hierarchy in `--out`:
 
 ### Optional Visual Outputs
 - `figures/`: `PNG` (`300 DPI`) + editable vector `PDF` for `S1`, `S2`, `T1`, `T2`, `T3`.
-- `chimerax/`: 4 independent `.bild` files (`MT_Axis`, `PF_Lines`, `Interface_Links`, `Reference_Overlay`) + `visualize.cxc`.
+- `chimerax/` contains four `.bild` files and `visualize.cxc` with 3D PF labels. A trajectory export also includes `overlay_frame.dcd`, which supplies the last analyzed coordinates to the scene.
 
 ---
 
@@ -201,6 +201,7 @@ Reference & Trajectory:
   --traj-length-unit {A,nm,auto}
                               Trajectory coordinate unit (REQUIRED for DCD: A or nm)
   --timeline PATH             Frame timestamp TSV/CSV file
+  --dt-ns DT_NS               Frame interval in ns without a timeline
   --ref-frame INT             0-based reference frame index (default: 0)
   --ref-window START:END      Equilibrium reference window in ns (e.g., 0:5)
   --start INT                 Start frame index (default: 0)
@@ -222,7 +223,7 @@ Geometry & Statistics:
 Output:
   --out DIR                   Output directory (required)
   --plots                     Generate publication PNG + vector figures
-  --chimerax                  Export 4-layer .bild + visualize.cxc overlay
+  --chimerax                  Export ChimeraX geometry and PF labels (BILD + CXC)
   --lang {en,zh}              Figure label language (default: en)
   --vector {pdf,svg}          Vector figure format (default: pdf)
 ```

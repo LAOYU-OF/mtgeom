@@ -13,9 +13,9 @@ Supports generating controlled ground-truth structures:
 from __future__ import annotations
 
 from pathlib import Path
-import struct
 from typing import Literal, Optional, Sequence
 import numpy as np
+from .io_readers import write_dcd
 
 
 def generate_synthetic_13pf_centroids(
@@ -215,26 +215,4 @@ def write_synthetic_dcd(
     frames_coords: Sequence[np.ndarray],
 ) -> Path:
     """Write standard CHARMM binary DCD (without unit cell) in whatever coordinates are passed."""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    n_frames = len(frames_coords)
-    n_atoms = len(frames_coords[0])
-    icntrl = [0] * 20
-    icntrl[0] = n_frames
-    icntrl[1] = 0
-    icntrl[2] = 1
-    icntrl[3] = n_frames
-    hdr = b"CORD" + struct.pack("<20i", *icntrl)
-    title = struct.pack("<i", 1) + b"mtgeom synthetic DCD".ljust(80, b" ")
-    with p.open("wb") as fh:
-        fh.write(struct.pack("<i", len(hdr)) + hdr + struct.pack("<i", len(hdr)))
-        fh.write(struct.pack("<i", len(title)) + title + struct.pack("<i", len(title)))
-        fh.write(struct.pack("<3i", 4, n_atoms, 4))
-        rec_bytes = n_atoms * 4
-        for coords in frames_coords:
-            arr = np.asarray(coords, dtype="<f4")
-            for ax in range(3):
-                fh.write(struct.pack("<i", rec_bytes))
-                fh.write(arr[:, ax].tobytes())
-                fh.write(struct.pack("<i", rec_bytes))
-    return p
+    return write_dcd(path, frames_coords)

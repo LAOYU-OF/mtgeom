@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import tempfile
 from typing import Callable, Optional
+import weakref
 import numpy as np
 
 from . import _ensure_mtgeom_importable
@@ -14,7 +15,12 @@ from . import _ensure_mtgeom_importable
 _ensure_mtgeom_importable()
 
 from mtgeom.baselines import build_user_reference_baseline, default_contact_profile
-from mtgeom.chimerax_export import export_chimerax_overlay
+from mtgeom.chimerax_export import (
+    PF_LABEL_HEIGHT_A,
+    PF_LABEL_OFFSET_A,
+    export_chimerax_overlay,
+    protofilament_labels,
+)
 from mtgeom.events import detect_separation_events
 from mtgeom.geometry import build_native_contact_bank, evaluate_frame_geometry
 from mtgeom.graph import DynamicConnectivityAnalyzer, core_anchor_from_topology
@@ -23,9 +29,11 @@ from mtgeom.io_readers import (
     StructureTopology,
     _apply_core_selection,
     infer_subunit_type,
+    load_structure,
     load_timeline_ns,
+    reference_for_target,
 )
-from mtgeom.pipeline import AnalysisResult, _compose_summary, _parse_ref_window, write_outputs
+from mtgeom.pipeline import AnalysisResult, _compose_summary, _parse_ref_window, trajectory_graph_results, write_outputs
 from mtgeom.topology import analyze_stage0_topology, compute_monomer_centroids
 from mtgeom.units import UnitProvenance
 
@@ -167,6 +175,25 @@ def structure_from_chimerax_model(
     return struct
 
 
+def _with_file_segment_ids(struct: StructureTopology) -> StructureTopology:
+    """Recover PDB segment IDs that ChimeraX does not expose on residues."""
+    path = Path(struct.source_path)
+    if path.suffix.lower() != ".pdb" or not path.is_file():
+        return struct
+    if len({m.chain_id for m in struct.monomers}) == len(struct.monomers):
+        return struct
+    source = load_structure(path)
+    if source.resolution != struct.resolution or len(source.monomers) != len(struct.monomers):
+        return struct
+    pairs = list(zip(struct.monomers, source.monomers))
+    if not all(
+        np.array_equal(current.resids, saved.resids) and current.resnames == saved.resnames
+        for current, saved in pairs
+    ):
+        return struct
+    return replace(struct, monomers=[replace(current, segid=saved.segid) for current, saved in pairs])
+
+
 def _get_or_build_ref_state(
     model,
     *,
@@ -177,10 +204,10 @@ def _get_or_build_ref_state(
     use_cache: bool = True,
 ) -> _CachedRefState:
     num_cs = int(getattr(model, "num_coordsets", 1))
-    ref_id = tuple(ref_model.id) if (ref_model is not None and ref_model is not model) else None
+    ref_key = weakref.ref(ref_model) if ref_model is not None and ref_model is not model else None
     cache_key = (
-        tuple(model.id),
-        ref_id,
+        weakref.ref(model),
+        ref_key,
         selection_mode,
         round(float(cg_cutoff), 4),
         round(float(aa_cutoff), 4),
@@ -198,7 +225,9 @@ def _get_or_build_ref_state(
     prof = default_contact_profile(tmpl_struct.resolution, native_contact_cutoff=cutoff)
 
     if ref_model is not None and ref_model is not model:
-        ref_struct = structure_from_chimerax_model(ref_model, selection_mode=selection_mode)
+        tmpl_struct = _with_file_segment_ids(tmpl_struct)
+        ref_struct = _with_file_segment_ids(structure_from_chimerax_model(ref_model, selection_mode=selection_mode))
+        ref_struct = reference_for_target(tmpl_struct, ref_struct)
         ref_cents = compute_monomer_centroids(ref_struct)
         sub_types = [m.subunit_type for m in ref_struct.monomers]
         topo = analyze_stage0_topology(ref_cents, sub_types)
@@ -253,7 +282,8 @@ def analyze_chimerax_structure(
         native_contact_cutoff=native_contact_cutoff,
     )
 
-    if ref_struct is not None and len(ref_struct.monomers) == len(struct.monomers):
+    if ref_struct is not None:
+        ref_struct = reference_for_target(struct, ref_struct)
         ref_cents = compute_monomer_centroids(ref_struct)
         topo = analyze_stage0_topology(ref_cents, [m.subunit_type for m in ref_struct.monomers])
         bl = build_user_reference_baseline(topo, ref_struct, reference_source="external_user_ref")
@@ -294,12 +324,16 @@ def analyze_chimerax_structure(
 
 
 def render_overlay_in_chimerax(session, model, res: AnalysisResult, *, show_ref: bool = False):
-    """Render 4 replaceable BILD layers grouped cleanly under one `mtgeom Overlay` parent model."""
+    """Attach replaceable BILD and label layers to the analyzed structure."""
     from chimerax.core.models import Model  # type: ignore
+    from chimerax.core.objects import Objects  # type: ignore
+    from chimerax.atomic import Atoms  # type: ignore
     from chimerax.bild.bild import read_bild  # type: ignore
+    from chimerax.label.label3d import label  # type: ignore
+    from chimerax.markers import MarkerSet  # type: ignore
 
     group_name = f"mtgeom Overlay ({model.name})"
-    existing = [m for m in session.models.list(type=Model) if m.name == group_name]
+    existing = [m for m in model.child_models() if m.name == group_name]
     if existing:
         session.models.close(existing)
 
@@ -323,7 +357,22 @@ def render_overlay_in_chimerax(session, model, res: AnalysisResult, *, show_ref:
                 lm.display = visible
                 group.add([lm])
                 layer_models[layer_name] = lm
-        session.models.add([group])
+        markers = MarkerSet(session, name="PF_Labels")
+        group.add([markers])
+        layer_models["PF_Labels"] = markers
+        for pf_id, anchor, text, is_seam in protofilament_labels(res.frame_results[-1], res.topology):
+            marker = markers.create_marker(anchor, (255, 255, 255, 0), radius=0.05, id=pf_id)
+            label(
+                session,
+                Objects(atoms=Atoms([marker])),
+                object_type="atoms",
+                text=text,
+                height=PF_LABEL_HEIGHT_A,
+                offset=PF_LABEL_OFFSET_A,
+                color=(255, 215, 0, 255) if is_seam else "auto",
+                bg_color=(36, 27, 16, 255) if is_seam else None,
+            )
+        model.add([group])
         return group, layer_models
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -457,9 +506,11 @@ def export_chimerax_full_trajectory(
 
     cs_ids = list(model.coordset_ids)
     n_total = len(cs_ids)
-    if timeline_path is not None and Path(timeline_path).exists():
+    if timeline_path is not None:
         all_times = load_timeline_ns(timeline_path, n_total)
     else:
+        if not np.isfinite(dt_ns_fallback) or dt_ns_fallback <= 0:
+            raise ValueError("The frame interval must be finite and positive when no timeline is supplied.")
         all_times = np.arange(n_total, dtype=np.float64) * float(dt_ns_fallback)
 
     sel_positions = list(range(0, n_total, stride))
@@ -470,14 +521,8 @@ def export_chimerax_full_trajectory(
     user_bl = state.user_baseline
     prof = state.contact_profile
     contact_bank = state.contact_bank
-    graph_analyzer = DynamicConnectivityAnalyzer(
-        len(state.template_struct.monomers),
-        state.sub_types,
-        core_anchor_nodes=state.core_anchors,
-    )
 
     frame_results = []
-    graph_results = []
     n_steps = len(sel_positions)
     for step_i, pos in enumerate(sel_positions):
         if progress_cb is not None:
@@ -485,9 +530,10 @@ def export_chimerax_full_trajectory(
             if keep_going is False:
                 raise RuntimeError("Export cancelled by user.")
         cs = model.coordset(cs_ids[pos])
-        coords_nm = np.asarray(cs.xyzs, dtype=np.float64)[state.bb_indices_global] * 0.1
+        all_coords_nm = np.asarray(cs.xyzs, dtype=np.float64) * 0.1
+        coords_nm = all_coords_nm[state.bb_indices_global]
         cents = compute_monomer_centroids(state.template_struct, coords_nm)
-        t_ns = float(all_times[pos]) if pos < len(all_times) else float(pos * dt_ns_fallback)
+        t_ns = float(all_times[pos])
         fr = evaluate_frame_geometry(
             frame_idx=pos,
             time_ns=t_ns,
@@ -500,12 +546,10 @@ def export_chimerax_full_trajectory(
             axis_mode="anchored",
             slice_mode=slice_mode,  # type: ignore[arg-type]
         )
-        gr = graph_analyzer.evaluate_frame(fr, apply_persistence=True)
         frame_results.append(fr)
-        graph_results.append(gr)
 
     times_sel = np.array([fr.time_ns for fr in frame_results], dtype=np.float64)
-    ref_start_idx, ref_end_idx, _rw_warn = _parse_ref_window(ref_window, times_sel)
+    ref_start_idx, ref_end_idx, rw_warn = _parse_ref_window(ref_window, times_sel)
 
     # Calibrate reference Q distribution on the reference window & populate Z_Q
     ref_q_lat = [
@@ -583,6 +627,9 @@ def export_chimerax_full_trajectory(
         fdr_alpha=fdr_alpha,
         min_persistence_ns=min_persistence_ns,
     )
+    if rw_warn:
+        ref_diag.warnings.insert(0, rw_warn)
+    graph_results = trajectory_graph_results(state.template_struct, topo, frame_results, ref_diag)
 
     # Longitudinal inter-dimer events (exact match to pipeline.analyze_trajectory)
     inter_lps = [lp for lp in topo.longitudinal_pairs if lp.kind == "inter-dimer"]
@@ -632,6 +679,7 @@ def export_chimerax_full_trajectory(
         ref_window_diagnostics=ref_diag,
         event_provenance={"lateral": lat_prov, "longitudinal": long_prov},
         unit_provenance_traj=state.template_struct.unit_provenance.to_dict(),
+        final_coords_nm=all_coords_nm,
     )
     res.summary_dict = _compose_summary(res)
     files = write_outputs(
@@ -645,6 +693,16 @@ def export_chimerax_full_trajectory(
     return res, files
 
 
+def _analysis_structures(structures):
+    from chimerax.markers import MarkerSet  # type: ignore
+
+    return [model for model in (structures or ()) if not isinstance(model, MarkerSet)]
+
+
+def format_metric(value, spec):
+    return format(value, spec) if value is not None and np.isfinite(value) else "N/A"
+
+
 def mtgeom_analyze_cmd(
     session,
     structures,
@@ -656,9 +714,14 @@ def mtgeom_analyze_cmd(
     render=True,
 ):
     """Execute `mtgeom analyze #1 [ref #2] [sliceMode local_ptf|global_z]` inside ChimeraX."""
-    ref_model = ref[0] if ref else None
+    from chimerax.core.errors import UserError  # type: ignore
+
+    models = _analysis_structures(structures)
+    if not models:
+        raise UserError("Select a microtubule structure to analyze.")
+    ref_model = next(iter(_analysis_structures(ref)), None)
     results = []
-    for model in structures:
+    for model in models:
         res, _group, _layers = run_analysis_on_chimerax_model(
             session,
             model,
@@ -676,8 +739,8 @@ def mtgeom_analyze_cmd(
         session.logger.info(
             f"[mtgeom v6.1] {model.name} ({res.structure.resolution}/{selection}, {slice_mode}): "
             f"{rep.topology_class} | PFs={rep.n_protofilaments} | Seam={rep.seam_interface_id} | "
-            f"R={sc['radius_mean_nm']:.2f} nm | e_max={sc['e_memet_max']:.3f} | "
-            f"eta_max={sc['eta_max']:.2f} | Q_lat={q_str} | F_sep={sc['F_lat_sep']*100:.1f}% | "
+            f"R={sc['radius_mean_nm']:.2f} nm | e_max={format_metric(sc['e_memet_max'], '.3f')} | "
+            f"eta_max={format_metric(sc['eta_max'], '.2f')} | Q_lat={q_str} | F_sep={format_metric(sc['F_lat_sep'], '.1%')} | "
             f"RMSD_ref={rmsd_str} | N_det={sc['N_detached']} (abn={sc['N_lattice_attached_abnormal']})"
         )
         results.append(res)
@@ -701,8 +764,13 @@ def mtgeom_export_cmd(
     vector="pdf",
 ):
     """Execute `mtgeom export #1 outDir "..."` inside ChimeraX."""
-    ref_model = ref[0] if ref else None
-    model = structures[0]
+    from chimerax.core.errors import UserError  # type: ignore
+
+    models = _analysis_structures(structures)
+    if not models:
+        raise UserError("Select a microtubule structure to export.")
+    ref_model = next(iter(_analysis_structures(ref)), None)
+    model = models[0]
     res, files = export_chimerax_full_trajectory(
         session,
         model,
@@ -750,7 +818,7 @@ def register_commands(ci, logger):
             ("aa_cutoff", FloatArg),
             ("render", BoolArg),
         ],
-        synopsis="Analyze microtubule protofilament 3D geometry and render 4-layer vector overlays.",
+        synopsis="Analyze microtubule geometry and display 3D overlays and protofilament labels.",
     )
     register("mtgeom analyze", desc_an, mtgeom_analyze_cmd, logger=logger)
 

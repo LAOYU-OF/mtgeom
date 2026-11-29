@@ -20,7 +20,7 @@ It natively supports **static structures** (`PDB`, `mmCIF`, `GRO`) and **MD traj
 | **Dynamic Connectivity Graph $G(t)=(V,E(t))$** | Distinguishes local interface opening (`N_lattice_attached_abnormal`) from true detachment from the anchored main lattice (`N_detached`, `N_detached_monomer`, `N_detached_dimer`, `N_detached_oligomer`, plus fragment lifecycle tracking). |
 | **Autocorrelation-Aware Event Statistics** | Reference-window stationarity diagnostics, Geyer initial-positive-sequence ACF / $\tau_{\text{corr}}$ block averaging, explicit testing-family Benjamini–Hochberg FDR ($q < 0.05$) + conservative Benjamini–Yekutieli ($q_{\text{BY}}$), persistence gating, and $t_{\text{onset}}$ confidence intervals. |
 | **User-Reference-Only Baseline Policy** | Never imposes hardcoded personal models or synthetic ideal lattices. Baselines are extracted strictly from the user's `--ref` structure, trajectory reference frame/window, or standalone `self_structure_only` pure geometry, with 11-field metadata provenance. |
-| **6 Publication Figures + ChimeraX 3D Plugin** | Exports `S1`, `S2`, `T1`, `T2`, `T3`, `C1` (`300 DPI PNG` + editable vector `PDF`, `Seam` always pinned at top/12 o'clock) plus an interactive **UCSF ChimeraX 1.6+ / 1.10 plugin** with live trajectory sync and 4 toggleable 3D vector layers. |
+| **6 Publication Figures + ChimeraX 3D Plugin** | Exports `S1`, `S2`, `T1`, `T2`, `T3`, `C1` (`300 DPI PNG` + editable vector `PDF`, `Seam` always pinned at top/12 o'clock) plus an interactive **UCSF ChimeraX 1.6+ / 1.10 plugin** with live trajectory sync and five toggleable 3D layers, including PF labels. |
 
 ---
 
@@ -133,7 +133,7 @@ mtgeom/
 │   ├── graph.py                # Dynamic connectivity graph G(t) & fragment lifecycle tracker
 │   ├── events.py               # Stationarity, ACF/tau_corr, block averaging & BH-FDR/BY events
 │   ├── plotting.py             # 6 publication figures (S1, S2, T1, T2, T3, C1)
-│   ├── chimerax_export.py      # 4-layer .bild + .cxc exporter
+│   ├── chimerax_export.py      # BILD geometry and CXC export with PF labels
 │   ├── pipeline.py             # High-level static & trajectory orchestration + CSV/JSON output
 │   ├── cli.py                  # `mtgeom analyze` command-line interface
 │   └── synthetic.py            # Synthetic 13_3 microtubule generator for verification

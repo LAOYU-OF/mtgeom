@@ -13,6 +13,8 @@ dependencies = [
     "ChimeraX-Core~=1.6",
     "ChimeraX-Atomic~=1.40",
     "ChimeraX-BILD~=1.0",
+    "ChimeraX-Label",
+    "ChimeraX-Markers",
     "ChimeraX-UI~=1.0",
 ]
 
@@ -29,7 +31,7 @@ classifiers = [
 
 [tool.chimerax.command."mtgeom analyze"]
 category = "Structure Analysis"
-synopsis = "Analyze microtubule protofilament 3D geometry and render 4-layer vector overlays"
+synopsis = "Analyze microtubule geometry and display 3D overlays and protofilament labels"
 
 [tool.chimerax.command."mtgeom export"]
 category = "Structure Analysis"

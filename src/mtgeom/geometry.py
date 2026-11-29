@@ -716,6 +716,8 @@ class FrameGeometryResult:
     curvature_decomposition: dict
     summary_card: dict
     warnings: list[str] = field(default_factory=list)
+    basis_e1: Optional[list[float]] = None
+    basis_e2: Optional[list[float]] = None
 
 
 def evaluate_frame_geometry(
@@ -740,19 +742,21 @@ def evaluate_frame_geometry(
     has_external_or_traj_ref = user_baseline.reference_source in ("external_user_ref", "trajectory_ref_frame")
     warnings_list: list[str] = []
 
-    # Axis determination for this frame
+    rmsd_ref, to_reference, shift = kabsch_rmsd(pts, topology.ref_centroids_nm)
+    ref_pts = topology.ref_centroids_nm
     if axis_mode == "anchored":
-        # Rigidly align current frame centroids onto reference centroids (or use anchored axis directly)
-        origin = topology.axis_origin_nm.copy()
-        axis_unit = topology.axis_unit.copy()
-        e1, e2 = topology.basis_e1.copy(), topology.basis_e2.copy()
+        # Carry the reference axes into the current coordinate system for measurement and display.
+        origin = (topology.axis_origin_nm - shift) @ to_reference
+        axis_unit = topology.axis_unit @ to_reference
+        e1, e2 = topology.basis_e1 @ to_reference, topology.basis_e2 @ to_reference
+        ref_pts = (ref_pts - shift) @ to_reference
     else:
         # Per-frame robust consensus axis & circle center using locked PF membership
         frags = [seg for pf in topology.protofilaments for seg in pf.contiguous_segments if len(seg) >= 2]
         from .topology import _consensus_axis_from_fragments
 
         ax = _consensus_axis_from_fragments(pts, frags)
-        if np.dot(ax, topology.axis_unit) < 0:
+        if np.dot(ax, topology.axis_unit @ to_reference) < 0:
             ax = -ax
         axis_unit = ax
         e1, e2 = make_orthonormal_basis(axis_unit)
@@ -792,7 +796,7 @@ def evaluate_frame_geometry(
             rmse_line = float("nan")
 
         # Reference cylindrical frame for this PF (use reference centroid in anchored mode!)
-        ref_pos = topology.ref_centroids_nm[pf.monomer_indices].mean(axis=0) if axis_mode == "anchored" else c_mean
+        ref_pos = ref_pts[pf.monomer_indices].mean(axis=0) if axis_mode == "anchored" else c_mean
         r_perp = (ref_pos - origin) - np.dot(ref_pos - origin, axis_unit) * axis_unit
         r_norm = float(np.linalg.norm(r_perp))
         e_r = r_perp / (r_norm + 1e-12)
@@ -878,6 +882,7 @@ def evaluate_frame_geometry(
                 "n_monomers": len(pf.monomer_indices),
                 "has_internal_vacancy": len(pf.internal_vacancies) > 0,
                 "centroid_nm": [float(v) for v in c_mean],
+                "plus_end_nm": m_pts[-1].tolist(),
                 "line_start_nm": [float(v) for v in (c_mean + np.dot(m_pts[0] - c_mean, v_hat) * v_hat)],
                 "line_end_nm": [float(v) for v in (c_mean + np.dot(m_pts[-1] - c_mean, v_hat) * v_hat)],
                 "line_dir": [float(v) for v in v_hat],
@@ -1135,9 +1140,6 @@ def evaluate_frame_geometry(
     r_mean = float(r_all.mean())
     r_cv = float(r_all.std() / (r_mean + 1e-12))
 
-    # Rigid-body RMSD relative to user reference centroids (0 for standalone self-frame)
-    rmsd_ref, _, _ = kabsch_rmsd(pts, topology.ref_centroids_nm)
-
     # Tip flaring summary
     tip_angles = [pm["theta_tip_deg"] for pm in pf_metrics if np.isfinite(pm["theta_tip_deg"])]
     flaring_count = sum(
@@ -1199,4 +1201,6 @@ def evaluate_frame_geometry(
         curvature_decomposition=curv_decomp,
         summary_card=summary_card,
         warnings=warnings_list,
+        basis_e1=e1.tolist(),
+        basis_e2=e2.tolist(),
     )

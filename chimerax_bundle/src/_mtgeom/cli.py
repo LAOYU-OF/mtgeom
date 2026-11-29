@@ -30,6 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--traj", default=None, help="Optional MD trajectory file (DCD, XTC).")
     p_an.add_argument("--ref", default=None, help="Optional user reference structure (PDB/mmCIF/GRO).")
     p_an.add_argument("--timeline", default=None, help="Optional per-frame timestamp TSV/CSV.")
+    p_an.add_argument("--dt-ns", type=float, default=0.1, help="Frame interval in ns when no timeline is supplied.")
     p_an.add_argument(
         "--length-unit",
         choices=("A", "nm", "auto"),
@@ -71,7 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--fdr-alpha", type=float, default=0.05, help="BH-FDR significance threshold.")
     p_an.add_argument("--out", required=True, help="Output directory.")
     p_an.add_argument("--plots", action="store_true", help="Generate publication figures (PNG + PDF/SVG).")
-    p_an.add_argument("--chimerax", action="store_true", help="Export 4-layer ChimeraX BILD + CXC overlay.")
+    p_an.add_argument("--chimerax", action="store_true", help="Export ChimeraX geometry and PF labels (BILD + CXC).")
     p_an.add_argument("--lang", choices=("en", "zh"), default="en", help="Plot label language.")
     p_an.add_argument("--vector", choices=("pdf", "svg"), default="pdf", help="Vector figure format.")
     return parser
@@ -80,6 +81,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        return _run(args)
+    except (OSError, ValueError, IndexError) as exc:
+        parser.error(str(exc))
+
+
+def _run(args: argparse.Namespace) -> int:
 
     if args.command == "analyze":
         if args.traj is None:
@@ -105,6 +113,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.traj,
                 ref_path=args.ref,
                 timeline_path=args.timeline,
+                dt_ns_fallback=args.dt_ns,
                 top_length_unit=args.length_unit,
                 traj_length_unit=traj_u,
                 ref_frame=args.ref_frame,
