@@ -505,18 +505,7 @@ def export_chimerax_full_trajectory(
         graph_results.append(gr)
 
     times_sel = np.array([fr.time_ns for fr in frame_results], dtype=np.float64)
-    rw_parsed = _parse_ref_window(ref_window)
-    if rw_parsed is not None:
-        t0_w, t1_w = rw_parsed
-        ref_mask = (times_sel >= t0_w) & (times_sel <= t1_w)
-        if np.any(ref_mask):
-            ref_start_idx = int(np.where(ref_mask)[0][0])
-            ref_end_idx = int(np.where(ref_mask)[0][-1]) + 1
-        else:
-            ref_start_idx, ref_end_idx = 0, max(1, min(len(times_sel) // 5, 10))
-    else:
-        ref_start_idx = 0
-        ref_end_idx = max(1, min(len(times_sel) // 5, 20))
+    ref_start_idx, ref_end_idx, _rw_warn = _parse_ref_window(ref_window, times_sel)
 
     # Calibrate reference Q distribution on the reference window & populate Z_Q
     ref_q_lat = [
