@@ -1,35 +1,37 @@
-# `mtgeom` — 微管三维几何、完整性与解离动力学分析工具（v0.6.2）
+# `mtgeom` — 微管三维几何、完整性与解离动力学分析工具（v0.6.3）
 
 [English](README.md) | [简体中文](README_zh.md)
 
 **`mtgeom`** 是一套面向科研人员的微管（Microtubule）三维原丝几何与结构失稳分析工具集，同时提供 **Python 包**、**命令行工具（CLI）** 和 **UCSF ChimeraX 原生交互插件**。
 
-工具同时兼容 **静态单帧结构**（`PDB`、`mmCIF`、`GRO`）与 **MD 分子动力学轨迹**（`DCD`、`XTC`），原生支持 **全原子（`CA`）** 与 **Martini 粗粒化（`BB`）** 体系，并针对 **完整 13 原丝微管** 与 **不完整微管**（缺整根原丝、原丝内部单体空洞、$<180^\circ$ 小弧片、参差末端）分别提供稳健算法。
+工具同时兼容 **静态单帧结构**（`PDB`、`mmCIF`、`GRO`）与 **MD 分子动力学轨迹**（`DCD`、`XTC`），原生支持 **全原子（`CA`）** 与 **Martini 粗粒化（`BB`）** 体系，并针对 **完整 13 原丝微管** 与 **不完整微管**（缺整根原丝、截断原丝、原丝内部单体空洞、$<180^\circ$ 小弧片、参差末端）分别提供稳健算法。
 
 ---
 
-## 核心特性（v0.6.2）
+## 核心特性（v0.6.3）
 
-- **Stage 0 微管完整性体检与自动拓扑识别**：
+- **Stage 0 微管完整性体检与规范拓扑识别**：
   - 防短管 PCA $90^\circ$ 翻转的共识定轴与稳健拟圆（仅对 $<180^\circ$ 小弧片启用软半径护栏）；
-  - 自动桥接原丝内部单体空洞、自动锁定 **`Seam`（A-lattice）** 与 **`B-lattice`** 界面、先天缺丝处标为 `open_boundary` 单独追踪开口宽度。
+  - 严格锁定规范左手 $13_3$ 环向顺序与 **`Seam`（`PF13-PF01`）**，自动保留缺失原丝槽位编号（`missing_pf_ids`）、识别**截断原丝（`truncated_protofilaments`）**并桥接原丝内部单体空洞；先天缺丝处标为 `open_boundary` 单独追踪开口宽度。
+- **新生跨缺口闭合引擎（De Novo Cross-Gap Closure）**：
+  - 自动识别缺丝/截断缺口两侧原丝，基于参考态原生横向接触线密度 $\rho_{\text{native,ref}}$ 计算高斯核平滑的新生闭合度 $C_{\text{new}}(z) = \rho_{\text{new}}(z)/\rho_{\text{native,ref}}$、轨迹峰值 $C_{\text{new}}(t)$ 及跨缺口最小宽度 $W_{\text{open}}$（`min_gap_d_perp_nm`）。
 - **局部中轴平行移动标架（PTF）截面压扁率**：
   - 默认 `local_ptf` 模式沿微管光滑中轴线 $\mathbf{C}(s)$ 建立无扭转 Bishop 平行移动标架，严格在局部法平面切取横截面，**彻底消除整体香蕉弯曲导致的虚假压扁**（同时保留 `global_z` 快速对照模式）。
 - **对侧原丝曲率矢量解耦**：
   - 通过 Huber 全环解耦 $\vec{\kappa}_i = \vec{\kappa}_{\text{shaft}} + \kappa_{\text{sym}}\hat{e}_{r,i} + \vec{\varepsilon}_i$，精确区分**整管弯曲**、**对称喇叭口外翻**与**单侧局部弯曲**。
-- **全原子与粗粒化独立标定的原生接触保留率 $Q$**：
-  - 采用 Best–Hummer–Eaton 连续平滑公式，默认配置 **`AA_CA = 0.80 nm`** 与 **`CG_BB = 1.10 nm`**；并行输出原始 $Q$、偏离量 $\Delta Q$ 及相对平衡态标准化指标 $Z_Q$，并附完整参数溯源。
+- **全原子与粗粒化独立标定的接触 $Q$ 与双物理分离阈值**：
+  - 采用 Best–Hummer–Eaton 连续平滑 $Q(t)$，默认配置 **`AA_CA = 0.80 nm`**（横向分离 $\Delta d_\perp \ge 1.00\text{ nm}$）与 **`CG_BB = 1.10 nm`**（横向分离 $\Delta d_\perp \ge 1.10\text{ nm}$），横向分离接触阈值默认为 **`Q_lat < 0.10`**（原生接触丢失 $>90\%$；纵向二聚体间 `Q_long < 0.30`），并行输出原始 $Q$、$\Delta Q$ 与标准化 $Z_Q$。
 - **严格的物理长度单位管理**：
   - 内部统一采用 `nm` / `deg` / `nm⁻¹`；`PDB`/`mmCIF` 默认 `Å`，`GRO`/`XTC` 默认 `nm`；**`DCD` 严禁静默猜测单位**，必须显式通过 `--traj-length-unit A|nm` 指定。
 - **动态连接图 $G(t)=(V,E(t))$ 脱落识别**：
   - 严格区分**“界面局部开裂但仍附着在管壁上”**（`N_lattice_attached_abnormal`）与**“彻底脱离主体晶格”**（`N_detached`，并细分独立脱落单体、二聚体、寡聚体片段与可逆重连历史）。
-- **时间自相关感知的动力学事件统计**：
-  - 参考窗平稳性漂移检验 + 自相关时间 $\tau_{\text{corr}}$ 块平均 + 明确检验家族的 **BH-FDR（$q<0.05$）** 与保守 **BY** 校验 + 持续门控与起裂时间置信区间 `[t_onset_ci_low, t_onset_ci_high]`。
+- **物理持久门控与可选参考窗统计检验**：
+  - 默认 `ref_window=None` 采用**纯物理双阈值 + $\ge 1.0\text{ ns}$ 持久门控**，避免将位置限制平衡期（NVT/NPT）误作无约束热涨落基线导致方差偏低；若显式提供无约束平衡参考窗 `--ref-window START:END`，则自动启用平稳性漂移检验、$\tau_{\text{corr}}$ 块平均、**BH-FDR（$q<0.05$）** / **BY** 检验及起裂置信区间。
 - **严格仅保留用户参考基线**：
   - 不内置任何个人模型或人工理想晶格基线；参考半径、参考界面间距与原生接触库均严格提取自用户 `--ref` 结构、轨迹参考帧/平衡窗或单帧纯几何自身（`self_structure_only`），附 11 项溯源元数据。
-- **6 张出版级科研图 + UCSF ChimeraX 原生插件**：
-  - 输出 `S1`、`S2`、`T1`、`T2`、`T3`、`C1`（300 DPI `PNG` + 可编辑矢量 `PDF`，`Seam` 固定置顶于 12 点钟 / 第 1 行）；
-  - ChimeraX 侧边栏插件支持一键分析、4 图层独立勾选与 **轨迹播放实时联动**。
+- **6 张出版级中英文双语科研图 + UCSF ChimeraX 原生插件**：
+  - 全面升级 `S1`–`C1`（300 DPI `PNG` + 可编辑矢量 `PDF`，支持 `--lang en|zh`，`★ Seam` 固定置顶于 12 点钟 / 第 1 行），覆盖三截面环图与闭合连线（`S1`）、正交虚实线 3D 简图 + 连续 $Q_{\text{lat}}(z)$ / $C_{\text{new}}(z)$（`S2`）、合并甘特事件总览（`T1`）、同对分离青框 + 跨缺口闭合联排时空图（`T2`）、正端外翻/径向位移 + 双向末态柱图（`T3`）及 $2\times 2$ 多轨迹 `e_max`/`θ_tip max` 对比图（`C1`）；
+  - ChimeraX 侧边栏插件支持一键分析、5 图层独立勾选（含原丝 PF 标签）与 **轨迹播放实时联动**。
 
 ---
 
@@ -37,10 +39,10 @@
 
 ### 方式一：UCSF ChimeraX 插件（适合图形化交互与 3D 叠画）
 普通用户**无需安装 Python 或额外依赖**：
-1. 在 [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) 下载单文件安装包 `chimerax_mtgeom-0.6.2-py3-none-any.whl`；
+1. 在 [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) 下载单文件安装包 `chimerax_mtgeom-0.6.3-py3-none-any.whl`；
 2. 打开 UCSF ChimeraX（1.6+ / 1.10），直接将 `.whl` 文件**拖进 ChimeraX 窗口**，或在底部命令行输入：
    ```text
-   toolshed install "你的路径/chimerax_mtgeom-0.6.2-py3-none-any.whl"
+   toolshed install "你的路径/chimerax_mtgeom-0.6.3-py3-none-any.whl"
    ```
 3. 重启后点击顶部菜单 **`Tools → Structure Analysis → mtgeom`**，或在命令行输入 `mtgeom analyze #1`。
 
@@ -55,9 +57,9 @@ cd mtgeom
 pip install -e .
 ```
 
-运行内置的 7 项 v6.1 合成基准验收测试以确认环境正常：
+运行内置完整测试套件（27 项测试，涵盖算法验收、Stage 0/S1 与绘图几何）以确认环境正常：
 ```bash
-pytest -v tests/test_v61_acceptance.py
+pytest -v tests
 ```
 
 ---
@@ -88,13 +90,14 @@ mtgeom analyze continuous_view.pdb \
     --traj continuous_view.dcd \
     --traj-length-unit A \
     --timeline continuous_timeline.tsv \
-    --ref-window 0:5 \
     --stride 5 \
     --selection core \
     --slice-mode local_ptf \
     --out results_traj \
     --plots \
     --chimerax
+    # 可选：仅当轨迹包含无位置限制的平衡基线段时再传入 `--ref-window START:END`
+    # （切勿将带位置限制的 NVT/NPT 阶段作为参考窗）
 ```
 
 ---

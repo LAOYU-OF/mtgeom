@@ -1,6 +1,6 @@
-# `mtgeom` v6.1 Mathematical Formulation & Parameter Provenance
+# `mtgeom` v0.6.3 Mathematical Formulation & Parameter Provenance
 
-This document specifies the mathematical definitions, algorithmic safeguards, baseline policy, and biophysical parameter provenance implemented in `mtgeom` v6.1.
+This document specifies the mathematical definitions, algorithmic safeguards, baseline policy, and biophysical parameter provenance implemented in `mtgeom` v0.6.3.
 
 ---
 
@@ -18,7 +18,7 @@ This document specifies the mathematical definitions, algorithmic safeguards, ba
 ### 1.2 User-Reference-Only Baseline Policy
 `mtgeom` **never** imposes hardcoded personal structures or synthetic ideal-lattice baselines. Reference geometry ($R_0$, lateral spacing, native contacts $\mathcal{C}_0$) is derived exclusively from:
 1. **`external_user_ref`**: an explicit user reference structure (`--ref ref.pdb`);
-2. **`trajectory_ref_frame`**: the trajectory's reference frame ($t_0$) and equilibrium reference window (`--ref-window`);
+2. **`trajectory_ref_frame`**: the trajectory's reference frame ($t_0$) and optional equilibrium reference window (`--ref-window`);
 3. **`self_structure_only`**: pure geometry of the input structure alone when analyzing a standalone static frame without `--ref`.
 
 Every baseline carries an 11-field metadata block (`species`, `tubulin_type`, `nucleotide_state`, `protofilament_number`, `lattice_type`, `resolution`, `selection_mode`, `ctt_treatment`, `reference_structure`, `baseline_version`, `calibration_date`); unknown fields remain `"unknown"`.
@@ -33,12 +33,16 @@ Every baseline carries an 11-field metadata block (`species`, `tubulin_type`, `n
    - Partial arcs $< 180^\circ$: soft radius prior $R \in [8.0, 15.0]\text{ nm}$ prevents divergence and sets `radius_prior_applied = true`.
 2. **Internal-Vacancy Fragment Bridging**:
    Non-overlapping segments sharing an azimuthal slot ($|\Delta\phi| < 0.35\,\Delta\phi_0 \approx 9.7^\circ$) with an integer-multiple axial gap $|\Delta z - (k+1)L_{\text{mon}}| \le 0.5\text{ nm}$ ($k \ge 1$) are merged into one protofilament with explicit `internal_vacancies`.
-3. **3-Start Lateral Pairing & Seam Classification**:
-   Adjacent protofilaments are paired by mutual nearest neighbors within axial stagger $|\Delta z| \le 2.0\text{ nm}$. Heterotypic ($\alpha\text{–}\beta$) interfaces are classified as **`Seam` (A-lattice)**; homotypic ($\alpha\text{–}\alpha$, $\beta\text{–}\beta$) as **`B-lattice`**; gaps across missing PF slots as **`open_boundary`**.
+3. **Canonical Left-Handed $13_3$ Ring Direction, Seam Lock & Missing-Slot Preservation**:
+   Protofilaments are ordered in the canonical left-handed $13_3$ clockwise ring direction when viewed from the plus end (`ring_direction = "cw_from_plus"`), with the heterotypic ($\alpha\text{–}\beta$) **`Seam` (A-lattice)** locked at **`PF13-PF01`** (and homotypic $\alpha\text{–}\alpha$, $\beta\text{–}\beta$ interfaces classified as **`B-lattice`**). Deleted protofilament slots preserve their canonical numbering (`missing_pf_ids`) and their flanking gaps are tracked as **`open_boundary`** rather than native interfaces.
+4. **Truncated Protofilament Detection (`truncated_protofilaments`)**:
+   Protofilaments missing $\ge 2$ terminal monomers relative to the full tube length at the `+end`, `-end`, or both ends are automatically identified, recording `pf_id`, `n_monomers`, `expected_monomers`, `missing_end`, `present_z_range_nm`, and `missing_z_range_nm`.
+5. **3-Start Lateral Pairing**:
+   Adjacent protofilaments are paired by mutual nearest neighbors within axial stagger $|\Delta z| \le 2.0\text{ nm}$.
 
 ---
 
-## 3. Local Geometry Metrics (Groups A–E)
+## 3. Local Geometry Metrics (Groups A–E & Cross-Gap Closure)
 
 ### Group A — Protofilament Global Line Fit & Cylindrical Tilt
 SVD line fit on protofilament monomer centroids gives unit direction $\hat{v}_i$ (oriented $-\to+$) and residual $\mathrm{RMSE}_i$. Projected onto the local cylindrical frame $(\hat{e}_z, \hat{e}_{r,i}, \hat{e}_{\phi,i})$:
@@ -66,10 +70,20 @@ Longitudinal subunit spacing $d_{\text{ax}}$ distinguishes `intra-dimer` vs. `in
 ### Group E — Resolution-Independent Best–Hummer–Eaton Native Contact Retention $Q$
 $$Q(t) = \frac{1}{|\mathcal{C}_0|}\sum_{(a,b)\in\mathcal{C}_0}\frac{1}{1+\exp\!\big[\beta_Q(r_{ab}(t)-\lambda_Q r_{ab}(t_0))\big]}$$
 with $\beta_Q = 50\text{ nm}^{-1}$, $\lambda_Q = 1.2$, and **independent resolution profiles**:
-- **`AA_CA`**: default `native_contact_cutoff = 0.80 nm`
-- **`CG_BB`**: default `native_contact_cutoff = 1.10 nm`
+- **`AA_CA`**: default `native_contact_cutoff = 0.80 nm`, lateral separation $\Delta d_\perp \ge 1.00\text{ nm}$ & $Q_{\text{lat}} < 0.10$
+- **`CG_BB`**: default `native_contact_cutoff = 1.10 nm`, lateral separation $\Delta d_\perp \ge 1.10\text{ nm}$ & $Q_{\text{lat}} < 0.10$
 
 Outputs raw $Q(t)$, equilibrium shift $\Delta Q(t) = Q(t) - \mu_{Q,\text{ref}}$, and standardized score $Z_Q(t) = (Q(t)-\mu_{Q,\text{ref}})/\sigma_{Q,\text{ref}}$.
+
+### Group F — De Novo Cross-Gap Closure Metrics ($W_{\text{open}}$ & $C_{\text{new}}$)
+For any defective lattice carrying deleted PF (`open_boundary`) or truncated PF (`truncated_protofilaments`) gaps, `mtgeom` automatically pairs the two flanking protofilaments $(A, B)$ across the missing axial span and evaluates two complementary closure metrics at every frame:
+1. **Minimum Cross-Gap Opening Width $W_{\text{open}}(t)$ (`min_gap_d_perp_nm`)**:
+   $$W_{\text{open}}(t) = \min_{\substack{m_a \in A_{\text{gap}},\; m_b \in B_{\text{gap}} \\ |z_b - z_a| \le 1.25\,L_{\text{mon}}}} \big\|(\mathbf{c}_{m_b} - \mathbf{c}_{m_a}) - \big((\mathbf{c}_{m_b} - \mathbf{c}_{m_a})\cdot\hat{a}\big)\hat{a}\big\|$$
+   evaluated prior to any contact-distance pre-filter so it continuously tracks closure from wide-open initial gaps ($\sim 10\text{–}11\text{ nm}$) down to native single-interface contact spacing ($\sim 5.0\text{–}5.5\text{ nm}$).
+2. **Gaussian-Kernel Normalized De Novo Closure Density $C_{\text{new}}(z)$**:
+   Every non-native backbone atom/bead contact $(a, b)$ across the gap within the resolution-specific cutoff ($r_{ab} \le r_{\text{cut}}$) contributes a Gaussian kernel centered at its axial midpoint $z_{ab}$ with bandwidth $\sigma_z = 0.45\,L_{\text{mon}}$, yielding the linear contact density $\rho_{\text{new}}(z)$ (`contacts / nm`). Normalizing by the system's own $t_0$ reference native lateral contact linear density $\rho_{\text{native,ref}} = \bar{N}_{\text{native}} / L_{\text{mon}}$ gives the dimensionless closure profile:
+   $$C_{\text{new}}(z) = \frac{\rho_{\text{new}}(z)}{\rho_{\text{native,ref}}}, \qquad C_{\text{new,max}}(t) = \max_z C_{\text{new}}(z, t)$$
+   where $C_{\text{new}} = 0$ indicates an open gap and $C_{\text{new}} \approx 1$ indicates native-like lateral contact packing across the healed defect.
 
 ---
 
@@ -88,11 +102,16 @@ Nodes $V$ are monomers; edges are `lateral`, `intra-dimer`, and `inter-dimer` bo
 - `N_detached` (total monomers disconnected from $C_{\text{main}}(t)$), broken down into `N_detached_monomer`, `N_detached_dimer`, `N_detached_oligomer`, and `N_detached_components` (with fragment formation/growth/reattachment tracking);
 - `N_lattice_attached_abnormal` (monomers still connected to $C_{\text{main}}(t)$ but carrying $\ge 1$ `separated` edge), `N_longitudinally_separated`, and `N_laterally_disconnected`.
 
-### 4.3 Autocorrelation-Aware Event Detection
-1. **Reference-window stationarity check** (global mean drift $|z| < 2.5$ and max single-entity drift $< 0.5\text{ nm}$);
-2. **Integrated autocorrelation time $\tau_{\text{corr}}$** via Geyer's initial positive sequence using the reference window's own physical step `dt_ref`, setting block size $B = \max(1, \lceil 2\tau_{\text{corr}}/\Delta t_{\text{ref}}\rceil)$;
-3. **Explicit testing family**: `single_trajectory × metric_family × N_entities × N_post_ref_blocks`, corrected via **Benjamini–Hochberg FDR ($q < 0.05$)** with conservative **Benjamini–Yekutieli ($q_{\text{BY}}$)** cross-check;
-4. **Joint physical + persistence gate**: lateral ($\Delta d_\perp \ge 1.0\text{ nm}$ [AA] / $1.1\text{ nm}$ [CG] and $Q_{\text{lat}} < 0.10$) or longitudinal `inter-dimer` ($\Delta d_{\text{ax}} \ge 1.5\text{ nm}$ and $Q_{\text{long}} < 0.30$) sustained for at least $\max(1.0\text{ ns}, 3\tau_{\text{corr}})$, outputting $t_{\text{onset}}$ with confidence interval `[t_onset_ci_low, t_onset_ci_high]`, rebound flag, and neighbor-propagation flag.
+### 4.3 Event Detection & Optional Autocorrelation-Aware Reference-Window Testing
+`mtgeom` supports two explicit, transparent event-detection modes recorded in `testing_family_provenance`:
+
+- **Default Operational Mode (`ref_window=None` — Pure Physical Persistence Gating)**:
+  Applies the joint physical separation criterion — lateral ($\Delta d_\perp \ge 1.00\text{ nm}$ [AA] / $1.10\text{ nm}$ [CG] and $Q_{\text{lat}} < 0.10$) or longitudinal `inter-dimer` ($\Delta d_{\text{ax}} \ge 1.50\text{ nm}$ and $Q_{\text{long}} < 0.30$) — gated by minimum sustained physical duration (`>= min_persistence_ns`, default `1.0 ns`). This default avoids false variance shrinkage when trajectories begin with position-restrained NVT/NPT equilibration phases.
+- **Optional Reference-Window Mode (explicit `--ref-window START:END`, unrestrained equilibrium only)**:
+  1. **Reference-window stationarity check** (global mean drift $|z| < 2.5$ and max single-entity drift $< 0.5\text{ nm}$);
+  2. **Integrated autocorrelation time $\tau_{\text{corr}}$** via Geyer's initial positive sequence using the reference window's own physical step `dt_ref`, setting block size $B = \max(1, \lceil 2\tau_{\text{corr}}/\Delta t_{\text{ref}}\rceil)$;
+  3. **Explicit testing family**: `single_trajectory × metric_family × N_entities × N_post_ref_blocks`, corrected via **Benjamini–Hochberg FDR ($q < 0.05$)** with conservative **Benjamini–Yekutieli ($q_{\text{BY}}$)** cross-check;
+  4. **Joint physical + persistence gate**: sustained for at least $\max(1.0\text{ ns}, 3\tau_{\text{corr}})$, outputting $t_{\text{onset}}$ with confidence interval `[t_onset_ci_low, t_onset_ci_high]`, rebound flag, and neighbor-propagation flag.
 
 ---
 
@@ -101,5 +120,5 @@ Nodes $V$ are monomers; edges are `lateral`, `intra-dimer`, and `inter-dimer` bo
 | Tier | Parameters | Biophysical Basis / Source |
 |---|---|---|
 | **T1 (Measured / Theoretical Physical Constants)** | $13_3$ helical twist $-27.69^\circ$, $Z$-rise $0.938\text{ nm}$; dimer repeat GDP $\sim 8.16\text{ nm}$ vs. GMPCPP $\sim 8.32\text{–}8.40\text{ nm}$; tip flaring $\sim 12^\circ\pm 7^\circ/\text{dimer}$; curved crystal $12^\circ\text{–}14^\circ/\text{monomer}$; elastic flattening $\sim 15\%$, Brazier critical $e_c = 2/9 \approx 0.222$ | Sui & Downing (2010); Zhang et al. (2015, 2018); Igaev & Grubmüller (2020); McIntosh et al. (2018); Ravelli et al. (2004); Kononova et al. (2014); Memet et al. (2018) |
-| **T2 (Model-Transferred / Geometric / User-Derived)** | User reference baseline $R_0, d_{\perp,0}$ (extracted strictly from `--ref` or trajectory $t_0$); lateral separation thresholds $\Delta d_\perp \ge 0.5 / 1.0\text{ nm}$ (AA) or $1.10\text{ nm}$ (CG); longitudinal `inter-dimer` separation $\Delta d_{\text{ax}} \ge 1.0 / 1.5\text{ nm}$; topology windows `long_bond=[3.3, 4.6] nm`, `stagger=2.0 nm`, `bridge_tol=±0.5 nm`, small-arc `radius_prior=[8.0, 15.0] nm` | Zakharov et al. (2015); Tong & Voth (2020); Grafmüller et al. (2013); microtubule lattice geometry |
-| **T3 (Statistical & Operational)** | `AA_CA` cutoff `0.80 nm`, `CG_BB` cutoff `1.10 nm`, $\beta_Q = 50\text{ nm}^{-1}$, $\lambda_Q = 1.2$, $Q_{\text{warn}} = 0.60$, $Q_{\text{lat,sep}} = 0.10$, $Q_{\text{long,sep}} = 0.30$, BH-FDR / BY $\alpha = 0.05$, persistence gate $\max(1.0\text{ ns}, 3\tau_{\text{corr}})$ | Best, Hummer & Eaton (2013); Benjamini & Hochberg (1995); Benjamini & Yekutieli (2001); empirical AA/Martini sensitivity calibration |
+| **T2 (Model-Transferred / Geometric / User-Derived)** | User reference baseline $R_0, d_{\perp,0}, \rho_{\text{native,ref}}$ (extracted strictly from `--ref` or trajectory $t_0$); lateral separation thresholds $\Delta d_\perp \ge 0.5 / 1.00\text{ nm}$ (AA) or $1.10\text{ nm}$ (CG); longitudinal `inter-dimer` separation $\Delta d_{\text{ax}} \ge 1.0 / 1.50\text{ nm}$; topology windows `long_bond=[3.3, 4.6] nm`, `stagger=2.0 nm`, `bridge_tol=±0.5 nm`, small-arc `radius_prior=[8.0, 15.0] nm` | Zakharov et al. (2015); Tong & Voth (2020); Grafmüller et al. (2013); microtubule lattice geometry |
+| **T3 (Statistical & Operational)** | `AA_CA` cutoff `0.80 nm`, `CG_BB` cutoff `1.10 nm`, $\beta_Q = 50\text{ nm}^{-1}$, $\lambda_Q = 1.2$, $Q_{\text{warn}} = 0.60$, $Q_{\text{lat,sep}} = 0.10$, $Q_{\text{long,sep}} = 0.30$, closure bandwidth $\sigma_z = 0.45\,L_{\text{mon}}$, BH-FDR / BY $\alpha = 0.05$ (when `--ref-window` set), persistence gate `>= 1.0 ns` (or $\max(1.0\text{ ns}, 3\tau_{\text{corr}})$) | Best, Hummer & Eaton (2013); Benjamini & Hochberg (1995); Benjamini & Yekutieli (2001); empirical AA/Martini sensitivity calibration |

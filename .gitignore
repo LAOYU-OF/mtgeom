@@ -23,6 +23,7 @@ validation_outputs/
 demo_output/
 scripts/run_real_calibration.py
 results_*/
+test_run_*/
 *.dcd
 *.xtc
 *.trr
