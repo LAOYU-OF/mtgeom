@@ -64,7 +64,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cross-section slicing mode (default: local_ptf Parallel Transport Frame).",
     )
     p_an.add_argument("--ref-frame", type=int, default=0, help="Reference frame index (0-based).")
-    p_an.add_argument("--ref-window", default=None, help="Equilibrium reference window 'start:end' in ns.")
+    p_an.add_argument(
+        "--ref-window",
+        default=None,
+        help="Optional equilibrium reference window 'start:end' in ns (enables BH-FDR statistical testing; omitted = pure physical persistence gating).",
+    )
     p_an.add_argument("--start", type=int, default=0, help="Start frame index.")
     p_an.add_argument("--stop", type=int, default=None, help="Stop frame index (exclusive).")
     p_an.add_argument("--stride", type=int, default=1, help="Frame stride.")

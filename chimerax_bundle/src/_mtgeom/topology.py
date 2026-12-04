@@ -119,6 +119,23 @@ class LongitudinalPairRecord:
 
 
 @dataclass
+class TruncatedProtofilament:
+    """Protofilament missing >= 2 terminal monomers relative to full tube length."""
+
+    pf_id: int
+    slot_idx: int
+    n_monomers: int
+    expected_monomers: int
+    missing_monomers: int
+    missing_end: Literal["plus", "minus", "both"]
+    present_z_range_nm: list[float]
+    missing_z_range_nm: list[float]
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
 class Stage0IntegrityReport:
     """Complete Stage 0 Microtubule Integrity Audit."""
 
@@ -142,6 +159,10 @@ class Stage0IntegrityReport:
     ref_z_stagger_nm: float
     polarity_source: str
     warnings: list[str] = field(default_factory=list)
+    missing_pf_ids: list[int] = field(default_factory=list)
+    truncated_protofilaments: list[dict] = field(default_factory=list)
+    pf_source_mapping: dict[str, str] = field(default_factory=dict)
+    ring_direction: Literal["cw_from_plus", "ccw_from_plus"] = "cw_from_plus"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -166,6 +187,9 @@ class MicrotubuleTopology:
     stagger_sign: float  # +1.0 or -1.0 matching observed z_j - z_i along +slot_idx
     integrity_report: Stage0IntegrityReport
     ref_centroids_nm: np.ndarray  # (M, 3) reference centroids
+    ref_slot_azimuth_rad: dict[int, float] = field(default_factory=dict)
+    ref_seam_azimuth_rad: Optional[float] = None
+    ring_direction: Literal["cw_from_plus", "ccw_from_plus"] = "cw_from_plus"
 
 
 def compute_monomer_centroids(structure: StructureTopology, coords_nm: Optional[np.ndarray] = None) -> np.ndarray:
@@ -460,6 +484,64 @@ def _determine_polarity(
     return axis_unit, "geometric_fallback_pos_z"
 
 
+def _match_lateral_pair_lists(
+    pts: np.ndarray,
+    origin: np.ndarray,
+    axis_unit: np.ndarray,
+    mons_a: Sequence[int],
+    mons_b: Sequence[int],
+    subunit_types: Sequence[str],
+    stagger_window_nm: float,
+) -> list[LateralPairMatch]:
+    """Mutual-nearest-neighbor lateral pairing along z between two adjacent protofilaments."""
+    if not mons_a or not mons_b:
+        return []
+    za = (pts[list(mons_a)] - origin) @ axis_unit
+    zb = (pts[list(mons_b)] - origin) @ axis_unit
+
+    best_b_for_a: dict[int, int] = {}
+    for ia, z_a in enumerate(za):
+        diffs = np.abs(zb - z_a)
+        ib = int(np.argmin(diffs))
+        if diffs[ib] <= stagger_window_nm:
+            best_b_for_a[ia] = ib
+
+    best_a_for_b: dict[int, int] = {}
+    for ib, z_b in enumerate(zb):
+        diffs = np.abs(za - z_b)
+        ia = int(np.argmin(diffs))
+        if diffs[ia] <= stagger_window_nm:
+            best_a_for_b[ib] = ia
+
+    matched: list[LateralPairMatch] = []
+    for ia, ib in sorted(best_b_for_a.items()):
+        if best_a_for_b.get(ib) != ia:
+            continue
+        ma = int(mons_a[ia])
+        mb = int(mons_b[ib])
+        dr = pts[mb] - pts[ma]
+        dz = float(np.dot(dr, axis_unit))
+        d_inplane = float(np.linalg.norm(dr - dz * axis_unit))
+        d_3d = float(np.linalg.norm(dr))
+        ta, tb = subunit_types[ma], subunit_types[mb]
+        if ta in ("alpha", "beta") and tb in ("alpha", "beta"):
+            ptype = f"{ta}-{tb}"
+        else:
+            ptype = "unknown"
+        matched.append(
+            LateralPairMatch(
+                monomer_i=ma,
+                monomer_j=mb,
+                axial_rank=len(matched),
+                ref_z_stagger_nm=dz,
+                ref_inplane_dist_nm=d_inplane,
+                ref_3d_dist_nm=d_3d,
+                pair_type=ptype,
+            )
+        )
+    return matched
+
+
 def analyze_stage0_topology(
     centroids_nm: np.ndarray,
     subunit_types: Sequence[Literal["alpha", "beta", "unknown"]],
@@ -470,6 +552,7 @@ def analyze_stage0_topology(
     radius_prior_nm: tuple[float, float] = (8.0, 15.0),
     target_pf_count: int = 13,
     native_max_inplane_nm: float = 7.0,
+    monomer_labels: Optional[Sequence[str]] = None,
 ) -> MicrotubuleTopology:
     """Execute Stage 0 Microtubule Integrity Audit and build locked reference topology."""
     pts = np.asarray(centroids_nm, dtype=np.float64)
@@ -637,7 +720,7 @@ def analyze_stage0_topology(
     else:
         cov_deg = _angular_coverage_deg(np.array([p["az"] for p in proto_raw])) if proto_raw else 0.0
 
-    # Sort protofilaments around the cylinder (increasing azimuth = counter-clockwise viewed from +end)
+    # Sort protofilaments around the cylinder (increasing azimuth = CCW viewed from +end)
     proto_raw.sort(key=lambda p: p["az"])
     n_pf = len(proto_raw)
 
@@ -658,28 +741,120 @@ def analyze_stage0_topology(
     else:
         est_n = target_pf_count
 
-    step_rad = 2.0 * np.pi / float(est_n)
+    def _assign_slots(items: list[dict], *, cw: bool, est_n_in: int) -> tuple[list[int], int]:
+        n_it = len(items)
+        if n_it == 0:
+            return [], est_n_in
+        if n_it == 1:
+            return [0], est_n_in
+        s_rad = 2.0 * np.pi / float(est_n_in)
+        slots = [0]
+        cur = 0
+        for i in range(1, n_it):
+            if cw:
+                dphi = float(np.mod(items[i - 1]["az"] - items[i]["az"], 2.0 * np.pi))
+            else:
+                dphi = float(np.mod(items[i]["az"] - items[i - 1]["az"], 2.0 * np.pi))
+            cur += max(1, int(round(dphi / s_rad)))
+            slots.append(cur)
+        if cw:
+            wrap_dphi = float(np.mod(items[-1]["az"] - items[0]["az"], 2.0 * np.pi))
+        else:
+            wrap_dphi = float(np.mod(items[0]["az"] - items[-1]["az"], 2.0 * np.pi))
+        wrap_steps = max(1, int(round(wrap_dphi / s_rad)))
+        total_s = cur + wrap_steps
+        est_out = est_n_in
+        if n_it == target_pf_count and total_s == target_pf_count:
+            est_out = target_pf_count
+        elif total_s >= n_it:
+            est_out = total_s
+        return slots, est_out
 
-    # Assign integer lattice slot indices around the ring
-    slot_indices: list[int] = []
-    if n_pf > 0:
-        cur_slot = 0
-        slot_indices.append(0)
-        for idx in range(1, n_pf):
-            dphi = proto_raw[idx]["az"] - proto_raw[idx - 1]["az"]
-            step_count = max(1, int(round(dphi / step_rad)))
-            cur_slot += step_count
-            slot_indices.append(cur_slot)
-        # Ensure est_n accommodates full wrap-around
-        wrap_dphi = (proto_raw[0]["az"] + 2.0 * np.pi) - proto_raw[-1]["az"]
-        wrap_steps = max(1, int(round(wrap_dphi / step_rad)))
-        total_slots = cur_slot + wrap_steps
-        if n_pf == target_pf_count and total_slots == target_pf_count:
-            est_n = target_pf_count
-        elif total_slots >= n_pf:
-            est_n = total_slots
+    # Determine canonical ring direction so PF_i -> PF_{i+1} follows positive axial stagger (dz > 0).
+    # For standard 13_3 left-handed microtubules, positive stagger runs clockwise viewed from +end.
+    prelim_slots_ccw, prelim_est_n = _assign_slots(proto_raw, cw=False, est_n_in=est_n)
+    b_dz_ccw: list[float] = []
+    all_dz_ccw: list[float] = []
+    if n_pf >= 2:
+        for idx in range(n_pf):
+            if n_pf == 2 and idx == 1:
+                continue
+            nxt = (idx + 1) % n_pf
+            s_diff = (prelim_slots_ccw[nxt] - prelim_slots_ccw[idx]) % prelim_est_n
+            if s_diff == 0:
+                s_diff = prelim_est_n
+            if s_diff != 1:
+                continue
+            matched = _match_lateral_pair_lists(
+                pts, origin, axis_unit,
+                proto_raw[idx]["monomers"], proto_raw[nxt]["monomers"],
+                subunit_types, stagger_window_nm,
+            )
+            if not matched:
+                continue
+            mean_ip = float(np.mean([m.ref_inplane_dist_nm for m in matched]))
+            if mean_ip >= native_max_inplane_nm:
+                continue
+            homo = sum(1 for m in matched if m.pair_type in ("alpha-alpha", "beta-beta"))
+            hetero = sum(1 for m in matched if m.pair_type in ("alpha-beta", "beta-alpha"))
+            dz_vals = [m.ref_z_stagger_nm for m in matched]
+            all_dz_ccw.extend(dz_vals)
+            if homo > hetero and homo >= 1:
+                b_dz_ccw.extend(dz_vals)
 
-    # Build temporary PF records (before optional Seam-based numbering rotation)
+    dz_probe = b_dz_ccw if b_dz_ccw else all_dz_ccw
+    med_dz_ccw = float(np.median(dz_probe)) if dz_probe else 0.0
+    if med_dz_ccw > 0.15:
+        traverse_cw = False
+        ring_direction: Literal["cw_from_plus", "ccw_from_plus"] = "ccw_from_plus"
+    else:
+        traverse_cw = True
+        ring_direction = "cw_from_plus"
+
+    if traverse_cw and n_pf >= 2:
+        proto_raw = list(reversed(proto_raw))
+
+    slot_indices, est_n = _assign_slots(proto_raw, cw=traverse_cw, est_n_in=est_n)
+
+    # Detect Seam in canonical ring order and rotate slots so Seam sits at PF{est_n:02d}-PF01
+    seam_pair_idx: Optional[int] = None
+    best_seam_score = 0
+    if n_pf >= 2:
+        for idx in range(n_pf):
+            if n_pf == 2 and idx == 1:
+                continue
+            nxt = (idx + 1) % n_pf
+            s_diff = (slot_indices[nxt] - slot_indices[idx]) % est_n
+            if s_diff == 0:
+                s_diff = est_n
+            if s_diff != 1:
+                continue
+            matched = _match_lateral_pair_lists(
+                pts, origin, axis_unit,
+                proto_raw[idx]["monomers"], proto_raw[nxt]["monomers"],
+                subunit_types, stagger_window_nm,
+            )
+            if not matched:
+                continue
+            mean_ip = float(np.mean([m.ref_inplane_dist_nm for m in matched]))
+            if mean_ip >= native_max_inplane_nm:
+                continue
+            homo = sum(1 for m in matched if m.pair_type in ("alpha-alpha", "beta-beta"))
+            hetero = sum(1 for m in matched if m.pair_type in ("alpha-beta", "beta-alpha"))
+            if hetero > homo and hetero >= 1 and (hetero - homo) > best_seam_score:
+                best_seam_score = hetero - homo
+                seam_pair_idx = idx
+
+    if seam_pair_idx is not None:
+        start_idx = (seam_pair_idx + 1) % n_pf
+        start_slot = slot_indices[start_idx]
+        proto_raw = proto_raw[start_idx:] + proto_raw[:start_idx]
+        slot_indices = [
+            (s - start_slot) % est_n
+            for s in (slot_indices[start_idx:] + slot_indices[:start_idx])
+        ]
+
+    # Build canonical PF records preserving missing slot IDs (pf_id = slot + 1)
     pfs: list[ProtofilamentRecord] = []
     all_vacancies: list[InternalVacancy] = []
     monomer_to_pf: dict[int, int] = {}
@@ -687,8 +862,8 @@ def analyze_stage0_topology(
     monomer_to_axial: dict[int, int] = {}
 
     for idx, p in enumerate(proto_raw):
-        pf_id = idx + 1
         slot = slot_indices[idx]
+        pf_id = slot + 1
         mons = p["monomers"]
         segs = p["segments"]
         # Assign axial integer indices respecting internal vacancies
@@ -744,50 +919,11 @@ def analyze_stage0_topology(
         if slot_diff == 0:
             slot_diff = est_n
 
-        # Attempt mutual-nearest-neighbor pairing along z
-        za = (pts[pf_a.monomer_indices] - origin) @ axis_unit
-        zb = (pts[pf_b.monomer_indices] - origin) @ axis_unit
-
-        best_b_for_a: dict[int, int] = {}
-        for ia, z_a in enumerate(za):
-            diffs = np.abs(zb - z_a)
-            ib = int(np.argmin(diffs))
-            if diffs[ib] <= stagger_window_nm:
-                best_b_for_a[ia] = ib
-
-        best_a_for_b: dict[int, int] = {}
-        for ib, z_b in enumerate(zb):
-            diffs = np.abs(za - z_b)
-            ia = int(np.argmin(diffs))
-            if diffs[ia] <= stagger_window_nm:
-                best_a_for_b[ib] = ia
-
-        matched: list[LateralPairMatch] = []
-        for ia, ib in sorted(best_b_for_a.items()):
-            if best_a_for_b.get(ib) != ia:
-                continue
-            ma = pf_a.monomer_indices[ia]
-            mb = pf_b.monomer_indices[ib]
-            dr = pts[mb] - pts[ma]
-            dz = float(np.dot(dr, axis_unit))
-            d_inplane = float(np.linalg.norm(dr - dz * axis_unit))
-            d_3d = float(np.linalg.norm(dr))
-            ta, tb = subunit_types[ma], subunit_types[mb]
-            if ta in ("alpha", "beta") and tb in ("alpha", "beta"):
-                ptype = f"{ta}-{tb}"
-            else:
-                ptype = "unknown"
-            matched.append(
-                LateralPairMatch(
-                    monomer_i=ma,
-                    monomer_j=mb,
-                    axial_rank=len(matched),
-                    ref_z_stagger_nm=dz,
-                    ref_inplane_dist_nm=d_inplane,
-                    ref_3d_dist_nm=d_3d,
-                    pair_type=ptype,
-                )
-            )
+        matched = _match_lateral_pair_lists(
+            pts, origin, axis_unit,
+            pf_a.monomer_indices, pf_b.monomer_indices,
+            subunit_types, stagger_window_nm,
+        )
 
         mean_inplane = float(np.mean([m.ref_inplane_dist_nm for m in matched])) if matched else np.inf
         is_native = (slot_diff == 1) and (mean_inplane < native_max_inplane_nm) and (len(matched) > 0)
@@ -835,7 +971,45 @@ def analyze_stage0_topology(
                 )
             )
 
-    # 6. Longitudinal pairs (intra-dimer vs inter-dimer, skipping internal vacancies)
+    # 6. Reference slot azimuths (all 0..est_n-1, interpolating missing slots) & reference Seam azimuth
+    dir_sign = -1.0 if traverse_cw else 1.0
+    step_rad_final = 2.0 * np.pi / float(max(1, est_n))
+    obs_slot_az: dict[int, float] = {pf.slot_idx: float(np.deg2rad(pf.azimuth_deg)) for pf in pfs}
+    ref_slot_azimuth_rad: dict[int, float] = {}
+    if obs_slot_az:
+        occ_sorted = sorted(obs_slot_az.keys())
+        for s in range(est_n):
+            if s in obs_slot_az:
+                ref_slot_azimuth_rad[s] = obs_slot_az[s]
+            else:
+                # Find nearest flanking occupied slots around the ring
+                prev_cands = [o for o in occ_sorted if o < s]
+                s_prev = prev_cands[-1] if prev_cands else occ_sorted[-1]
+                next_cands = [o for o in occ_sorted if o > s]
+                s_next = next_cands[0] if next_cands else occ_sorted[0]
+                d_prev = (s - s_prev) % est_n
+                d_total = (s_next - s_prev) % est_n
+                if d_total == 0:
+                    az_s = obs_slot_az[s_prev] + dir_sign * d_prev * step_rad_final
+                else:
+                    arc = dir_sign * float(
+                        np.mod(dir_sign * (obs_slot_az[s_next] - obs_slot_az[s_prev]), 2.0 * np.pi)
+                    )
+                    if abs(arc) < 1e-9:
+                        arc = dir_sign * 2.0 * np.pi
+                    az_s = obs_slot_az[s_prev] + arc * (d_prev / float(d_total))
+                ref_slot_azimuth_rad[s] = float(np.mod(az_s, 2.0 * np.pi))
+
+    ref_seam_azimuth_rad: Optional[float] = None
+    seam_ifc = next((ifc for ifc in interfaces if ifc.lattice_kind == "Seam"), None)
+    if seam_ifc is not None and seam_ifc.slot_i in ref_slot_azimuth_rad and seam_ifc.slot_j in ref_slot_azimuth_rad:
+        a_i = ref_slot_azimuth_rad[seam_ifc.slot_i]
+        a_j = ref_slot_azimuth_rad[seam_ifc.slot_j]
+        v_seam = np.array([np.cos(a_i) + np.cos(a_j), np.sin(a_i) + np.sin(a_j)], dtype=np.float64)
+        if np.linalg.norm(v_seam) > 1e-9:
+            ref_seam_azimuth_rad = float(np.mod(np.arctan2(v_seam[1], v_seam[0]), 2.0 * np.pi))
+
+    # 7. Longitudinal pairs (intra-dimer vs inter-dimer, skipping internal vacancies)
     long_pairs: list[LongitudinalPairRecord] = []
     n_intact_dimers = 0
     paired_in_dimer = set()
@@ -878,14 +1052,103 @@ def analyze_stage0_topology(
     ref_r_mean = float(r_vals.mean())
     ref_r_std = float(r_vals.std())
 
+    stagger_med = float(np.median(observed_staggers)) if observed_staggers else 0.938
+    stagger_sign = 1.0 if (not observed_stagger_signed or np.median(observed_stagger_signed) >= 0) else -1.0
+
+    # 8. Detect truncated / partially deleted protofilaments
+    pf_lengths = [len(pf.monomer_indices) for pf in pfs]
+    truncated_pfs: list[TruncatedProtofilament] = []
+    if pfs and max(pf_lengths) >= 4:
+        max_len = max(pf_lengths)
+        full_lens = [L for L in pf_lengths if L >= 0.75 * max_len]
+        expected_len = int(round(float(np.median(full_lens)))) if full_lens else max_len
+        pf_z_bounds: dict[int, tuple[float, float]] = {}
+        for pf in pfs:
+            zs_pf = (pts[pf.monomer_indices] - origin) @ axis_unit
+            pf_z_bounds[pf.pf_id] = (float(zs_pf.min()), float(zs_pf.max()))
+
+        full_z_los = [pf_z_bounds[pf.pf_id][0] for pf in pfs if len(pf.monomer_indices) >= expected_len - 1]
+        full_z_his = [pf_z_bounds[pf.pf_id][1] for pf in pfs if len(pf.monomer_indices) >= expected_len - 1]
+        z_min_ref = float(np.median(full_z_los)) if full_z_los else float(np.min([b[0] for b in pf_z_bounds.values()]))
+        z_max_ref = float(np.median(full_z_his)) if full_z_his else float(np.max([b[1] for b in pf_z_bounds.values()]))
+
+        pf_by_slot = {pf.slot_idx: pf for pf in pfs}
+        seam_slots = (seam_ifc.slot_i, seam_ifc.slot_j) if seam_ifc is not None else None
+
+        for pf in pfs:
+            n_int_vac = sum(v.missing_monomers for v in pf.internal_vacancies)
+            end_missing = expected_len - len(pf.monomer_indices) - n_int_vac
+            if expected_len >= 4 and end_missing >= 2:
+                z_lo, z_hi = pf_z_bounds[pf.pf_id]
+                # Estimate expected [z_lo_exp, z_hi_exp] using immediate full-length B-lattice neighbor(s)
+                exp_los: list[float] = []
+                exp_his: list[float] = []
+                prev_slot = (pf.slot_idx - 1) % est_n
+                next_slot = (pf.slot_idx + 1) % est_n
+                if prev_slot in pf_by_slot and len(pf_by_slot[prev_slot].monomer_indices) >= expected_len - 1:
+                    if seam_slots != (prev_slot, pf.slot_idx):
+                        nb_lo, nb_hi = pf_z_bounds[pf_by_slot[prev_slot].pf_id]
+                        exp_los.append(nb_lo + stagger_sign * stagger_med)
+                        exp_his.append(nb_hi + stagger_sign * stagger_med)
+                if next_slot in pf_by_slot and len(pf_by_slot[next_slot].monomer_indices) >= expected_len - 1:
+                    if seam_slots != (pf.slot_idx, next_slot):
+                        nb_lo, nb_hi = pf_z_bounds[pf_by_slot[next_slot].pf_id]
+                        exp_los.append(nb_lo - stagger_sign * stagger_med)
+                        exp_his.append(nb_hi - stagger_sign * stagger_med)
+                z_lo_exp = float(np.mean(exp_los)) if exp_los else z_min_ref
+                z_hi_exp = float(np.mean(exp_his)) if exp_his else z_max_ref
+
+                gap_minus = max(0.0, z_lo - z_lo_exp)
+                gap_plus = max(0.0, z_hi_exp - z_hi)
+                gap_thresh = 1.2 * obs_mon_rise
+                if gap_minus >= gap_thresh and gap_plus >= gap_thresh:
+                    miss_end: Literal["plus", "minus", "both"] = "both"
+                    miss_z_range = [round(z_lo_exp, 3), round(z_hi_exp, 3)]
+                elif gap_plus >= gap_minus:
+                    miss_end = "plus"
+                    miss_z_range = [round(z_hi, 3), round(max(z_hi, z_hi_exp), 3)]
+                else:
+                    miss_end = "minus"
+                    miss_z_range = [round(min(z_lo, z_lo_exp), 3), round(z_lo, 3)]
+
+                truncated_pfs.append(
+                    TruncatedProtofilament(
+                        pf_id=pf.pf_id,
+                        slot_idx=pf.slot_idx,
+                        n_monomers=len(pf.monomer_indices),
+                        expected_monomers=expected_len,
+                        missing_monomers=int(end_missing),
+                        missing_end=miss_end,
+                        present_z_range_nm=[round(z_lo, 3), round(z_hi, 3)],
+                        missing_z_range_nm=miss_z_range,
+                    )
+                )
+
+    # 9. Source chain/segid mapping per canonical PF
+    pf_source_mapping: dict[str, str] = {}
+    if monomer_labels is not None and len(monomer_labels) == n_mon:
+        for pf in pfs:
+            lbls = [str(monomer_labels[m]).strip() for m in pf.monomer_indices if str(monomer_labels[m]).strip()]
+            if not lbls:
+                pf_source_mapping[f"PF{pf.pf_id:02d}"] = ""
+            elif len(lbls) == 1:
+                pf_source_mapping[f"PF{pf.pf_id:02d}"] = lbls[0]
+            elif lbls[0] != lbls[-1]:
+                pf_source_mapping[f"PF{pf.pf_id:02d}"] = f"{lbls[0]}..{lbls[-1]}"
+            else:
+                pf_source_mapping[f"PF{pf.pf_id:02d}"] = f"{lbls[0]} (x{len(lbls)})"
+
     occupied_slots = set(slot_indices)
     missing_slots = [s for s in range(est_n) if s not in occupied_slots]
+    missing_pf_ids = [s + 1 for s in missing_slots]
     has_open_boundary = any(ifc.kind == "open_boundary" for ifc in interfaces)
-    pf_lengths = [len(pf.monomer_indices) for pf in pfs]
     end_morph: Literal["blunt", "tapered"] = (
         "tapered" if (pf_lengths and (max(pf_lengths) - min(pf_lengths) >= 2)) else "blunt"
     )
 
+    is_severe_trunc = any(
+        (t.missing_monomers >= 4 or t.n_monomers <= 0.5 * t.expected_monomers) for t in truncated_pfs
+    )
     is_complete_13 = (
         n_pf == 13
         and est_n == 13
@@ -893,6 +1156,7 @@ def analyze_stage0_topology(
         and not all_vacancies
         and not has_open_boundary
         and not orphan_singletons
+        and not truncated_pfs
     )
     branch_mode: Literal["complete_13pf", "incomplete_or_defective"] = (
         "complete_13pf" if is_complete_13 else "incomplete_or_defective"
@@ -900,12 +1164,17 @@ def analyze_stage0_topology(
     if cov_deg < 210.0:
         topo_class = f"sheet({cov_deg:.0f}deg)"
     elif has_open_boundary or missing_slots:
-        topo_class = f"open_cylinder({n_pf}/{est_n})"
+        if truncated_pfs:
+            topo_class = f"open_cylinder({n_pf}/{est_n}, {len(truncated_pfs)} truncated)"
+        else:
+            topo_class = f"open_cylinder({n_pf}/{est_n})"
+    elif truncated_pfs:
+        if is_severe_trunc:
+            topo_class = f"partially_open_cylinder({n_pf}, {len(truncated_pfs)} truncated)"
+        else:
+            topo_class = f"closed_cylinder_tapered({n_pf})"
     else:
         topo_class = f"closed_cylinder({n_pf})"
-
-    stagger_med = float(np.median(observed_staggers)) if observed_staggers else 0.938
-    stagger_sign = 1.0 if (not observed_stagger_signed or np.median(observed_stagger_signed) >= 0) else -1.0
 
     report = Stage0IntegrityReport(
         branch_mode=branch_mode,
@@ -917,7 +1186,11 @@ def analyze_stage0_topology(
         n_protofilaments=n_pf,
         estimated_lattice_pf_count=est_n,
         missing_pf_slots=missing_slots,
+        missing_pf_ids=missing_pf_ids,
         internal_vacancies=[v.to_dict() for v in all_vacancies],
+        truncated_protofilaments=[t.to_dict() for t in truncated_pfs],
+        pf_source_mapping=pf_source_mapping,
+        ring_direction=ring_direction,
         end_morphology=end_morph,
         seam_interface_id=seam_interface_id,
         azimuthal_coverage_deg=round(cov_deg, 2),
@@ -946,4 +1219,7 @@ def analyze_stage0_topology(
         stagger_sign=stagger_sign,
         integrity_report=report,
         ref_centroids_nm=pts.copy(),
+        ref_slot_azimuth_rad=ref_slot_azimuth_rad,
+        ref_seam_azimuth_rad=ref_seam_azimuth_rad,
+        ring_direction=ring_direction,
     )

@@ -4,7 +4,7 @@ build-backend = "chimerax.bundle_builder.cx_pep517"
 
 [project]
 name = "ChimeraX-mtgeom"
-version = "0.6.1"
+version = "0.6.2"
 description = "Microtubule protofilament 3D geometry, integrity, and instability analysis (mtgeom v6.1)."
 authors = [{ name = "mtgeom developers" }]
 license = "MIT"

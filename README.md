@@ -1,4 +1,4 @@
-# `mtgeom` — Microtubule 3D Geometry, Integrity & Instability Analysis (v6.1)
+# `mtgeom` — Microtubule 3D Geometry, Integrity & Instability Analysis (v0.6.2)
 
 [English](README.md) | [简体中文](README_zh.md)
 
@@ -8,7 +8,7 @@ It natively supports **static structures** (`PDB`, `mmCIF`, `GRO`) and **MD traj
 
 ---
 
-## Key Capabilities (v6.1)
+## Key Capabilities (v0.6.2)
 
 | Capability | Design & Biophysical Rationale |
 |---|---|
@@ -27,11 +27,11 @@ It natively supports **static structures** (`PDB`, `mmCIF`, `GRO`) and **MD traj
 ## Installation
 
 ### Option A: UCSF ChimeraX Plugin (Recommended for Interactive 3D Inspection)
-Download `chimerax_mtgeom-0.6.1-py3-none-any.whl` from the [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) page (pure Python, self-contained — no external `mtgeom` install needed!), then either:
+Download `chimerax_mtgeom-0.6.2-py3-none-any.whl` from the [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) page (pure Python, self-contained — no external `mtgeom` install needed!), then either:
 - **Drag and drop** the `.whl` file directly into the UCSF ChimeraX window, **or**
 - Run in the ChimeraX command line:
   ```text
-  toolshed install "/path/to/chimerax_mtgeom-0.6.1-py3-none-any.whl"
+  toolshed install "/path/to/chimerax_mtgeom-0.6.2-py3-none-any.whl"
   ```
 Then open **`Tools → Structure Analysis → mtgeom`** or run `mtgeom analyze #1`. See [`docs/CHIMERAX_GUIDE.md`](docs/CHIMERAX_GUIDE.md) for the complete GUI & command guide.
 

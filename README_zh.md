@@ -1,4 +1,4 @@
-# `mtgeom` — 微管三维几何、完整性与解离动力学分析工具（v6.1）
+# `mtgeom` — 微管三维几何、完整性与解离动力学分析工具（v0.6.2）
 
 [English](README.md) | [简体中文](README_zh.md)
 
@@ -8,7 +8,7 @@
 
 ---
 
-## 核心特性（v6.1）
+## 核心特性（v0.6.2）
 
 - **Stage 0 微管完整性体检与自动拓扑识别**：
   - 防短管 PCA $90^\circ$ 翻转的共识定轴与稳健拟圆（仅对 $<180^\circ$ 小弧片启用软半径护栏）；
@@ -37,10 +37,10 @@
 
 ### 方式一：UCSF ChimeraX 插件（适合图形化交互与 3D 叠画）
 普通用户**无需安装 Python 或额外依赖**：
-1. 在 [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) 下载单文件安装包 `chimerax_mtgeom-0.6.1-py3-none-any.whl`；
+1. 在 [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) 下载单文件安装包 `chimerax_mtgeom-0.6.2-py3-none-any.whl`；
 2. 打开 UCSF ChimeraX（1.6+ / 1.10），直接将 `.whl` 文件**拖进 ChimeraX 窗口**，或在底部命令行输入：
    ```text
-   toolshed install "你的路径/chimerax_mtgeom-0.6.1-py3-none-any.whl"
+   toolshed install "你的路径/chimerax_mtgeom-0.6.2-py3-none-any.whl"
    ```
 3. 重启后点击顶部菜单 **`Tools → Structure Analysis → mtgeom`**，或在命令行输入 `mtgeom analyze #1`。
 

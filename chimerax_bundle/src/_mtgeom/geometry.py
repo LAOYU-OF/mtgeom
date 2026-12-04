@@ -172,12 +172,24 @@ def _rodrigues_transport(t_prev: np.ndarray, t_next: np.ndarray, vec: np.ndarray
 def build_parallel_transport_frames(
     centers_3d: np.ndarray,
     tangents_3d: np.ndarray,
+    *,
+    ref_e1: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Propagate twist-free Parallel Transport Frame (N, B) along centerline tangents T."""
     K = len(centers_3d)
     N = np.zeros((K, 3), dtype=np.float64)
     B = np.zeros((K, 3), dtype=np.float64)
-    n0, b0 = make_orthonormal_basis(tangents_3d[0])
+    if ref_e1 is not None:
+        t0 = tangents_3d[0] / (np.linalg.norm(tangents_3d[0]) + 1e-12)
+        n0 = ref_e1 - np.dot(ref_e1, t0) * t0
+        if np.linalg.norm(n0) > 1e-8:
+            n0 /= np.linalg.norm(n0)
+            b0 = np.cross(t0, n0)
+            b0 /= np.linalg.norm(b0) + 1e-12
+        else:
+            n0, b0 = make_orthonormal_basis(t0)
+    else:
+        n0, b0 = make_orthonormal_basis(tangents_3d[0])
     N[0], B[0] = n0, b0
     for m in range(1, K):
         n_m = _rodrigues_transport(tangents_3d[m - 1], tangents_3d[m], N[m - 1])
@@ -232,6 +244,8 @@ class NativeContactBank:
     profile: ContactCalibrationProfile
     lateral_contacts: dict[tuple[str, int], PairNativeContacts]  # (interface_id, axial_rank) -> contacts
     longitudinal_contacts: dict[tuple[int, int], PairNativeContacts]  # (mon_minus, mon_plus) -> contacts
+    monomer_atom_indices: Optional[list[np.ndarray]] = None
+    mean_native_pair_contacts: float = float("nan")
 
 
 def build_native_contact_bank(
@@ -285,11 +299,33 @@ def build_native_contact_bank(
     for lp in topology.longitudinal_pairs:
         long_bank[(lp.monomer_minus, lp.monomer_plus)] = _pair_contacts(lp.monomer_minus, lp.monomer_plus)
 
+    lat_counts = [len(c.r0_nm) for c in lat_bank.values() if len(c.r0_nm) > 0]
+    mean_lat_c = float(np.mean(lat_counts)) if lat_counts else float("nan")
+
     return NativeContactBank(
         profile=profile,
         lateral_contacts=lat_bank,
         longitudinal_contacts=long_bank,
+        monomer_atom_indices=mon_bb,
+        mean_native_pair_contacts=mean_lat_c,
     )
+
+
+def _evaluate_contact_q_array(
+    coords_nm: np.ndarray,
+    contacts: PairNativeContacts,
+    profile: ContactCalibrationProfile,
+) -> tuple[np.ndarray, float, float, int]:
+    """Return (per_contact_q, Q_smooth, Q_hard, n_native_contacts) via Best-Hummer-Eaton formula."""
+    n_c = len(contacts.r0_nm)
+    if n_c == 0:
+        return np.empty(0, dtype=np.float64), float("nan"), float("nan"), 0
+    r = np.linalg.norm(coords_nm[contacts.idx_b] - coords_nm[contacts.idx_a], axis=1)
+    exponent = np.clip(profile.beta_Q * (r - profile.lambda_Q * contacts.r0_nm), -60.0, 60.0)
+    q_each = 1.0 / (1.0 + np.exp(exponent))
+    q_smooth = float(np.mean(q_each))
+    q_hard = float(np.mean(r <= profile.lambda_Q * profile.native_contact_cutoff))
+    return q_each, q_smooth, q_hard, n_c
 
 
 def evaluate_contact_q(
@@ -298,14 +334,464 @@ def evaluate_contact_q(
     profile: ContactCalibrationProfile,
 ) -> tuple[float, float, int]:
     """Return (Q_smooth, Q_hard, n_native_contacts) via Best-Hummer-Eaton formula."""
-    n_c = len(contacts.r0_nm)
-    if n_c == 0:
-        return float("nan"), float("nan"), 0
-    r = np.linalg.norm(coords_nm[contacts.idx_b] - coords_nm[contacts.idx_a], axis=1)
-    exponent = np.clip(profile.beta_Q * (r - profile.lambda_Q * contacts.r0_nm), -60.0, 60.0)
-    q_smooth = float(np.mean(1.0 / (1.0 + np.exp(exponent))))
-    q_hard = float(np.mean(r <= profile.lambda_Q * profile.native_contact_cutoff))
+    _, q_smooth, q_hard, n_c = _evaluate_contact_q_array(coords_nm, contacts, profile)
     return q_smooth, q_hard, n_c
+
+
+def _group_contiguous_pair_runs(
+    pair_rows: list[dict],
+    ref_z_by_rank: dict[int, float],
+    ref_monomer_rise_nm: float,
+) -> list[list[dict]]:
+    """Split lateral pairs along an interface into physically contiguous axial runs.
+
+    Never bridges across missing/deleted monomer gaps or internal vacancies:
+    a new run starts whenever consecutive pair axial spacing exceeds 1.6 * ref_monomer_rise_nm
+    in either reference or current coordinates.
+    """
+    valid = [r for r in pair_rows if np.isfinite(r.get("axial_position_nm", np.nan))]
+    if not valid:
+        return []
+    ordered = sorted(valid, key=lambda r: (int(r["axial_rank"]), float(r["axial_position_nm"])))
+    rise = float(ref_monomer_rise_nm) if (np.isfinite(ref_monomer_rise_nm) and ref_monomer_rise_nm > 0) else 4.07
+    gap_thresh = 1.6 * rise
+
+    runs: list[list[dict]] = [[ordered[0]]]
+    for prev, curr in zip(ordered[:-1], ordered[1:]):
+        dz_cur = abs(float(curr["axial_position_nm"]) - float(prev["axial_position_nm"]))
+        rk_prev = int(prev["axial_rank"])
+        rk_curr = int(curr["axial_rank"])
+        dz_ref = (
+            abs(ref_z_by_rank[rk_curr] - ref_z_by_rank[rk_prev])
+            if (rk_prev in ref_z_by_rank and rk_curr in ref_z_by_rank)
+            else dz_cur
+        )
+        if dz_cur > gap_thresh or dz_ref > gap_thresh:
+            runs.append([curr])
+        else:
+            runs[-1].append(curr)
+    return runs
+
+
+def _build_interface_axial_profiles(
+    pair_rows: list[dict],
+    ref_z_by_rank: dict[int, float],
+    contact_z_q_by_rank: dict[int, tuple[np.ndarray, np.ndarray]],
+    ref_monomer_rise_nm: float,
+    *,
+    dz_grid_nm: float = 0.35,
+    sigma_factor: float = 0.45,
+) -> tuple[list[dict], list[dict]]:
+    """Build smooth continuous axial profiles along each physically contiguous run.
+
+    Returns (axial_q_profile, axial_d_perp_profile), where each is a list of segment dicts
+    `{"z_nm": [...], "q"|"d_perp_nm": [...], "z_lo_nm": ..., "z_hi_nm": ..., "n_contacts": ..., "n_pairs": ...}`.
+    """
+    rise = float(ref_monomer_rise_nm) if (np.isfinite(ref_monomer_rise_nm) and ref_monomer_rise_nm > 0) else 4.07
+    sigma_z = max(0.25, float(sigma_factor) * rise)
+    runs = _group_contiguous_pair_runs(pair_rows, ref_z_by_rank, rise)
+    if not runs:
+        return [], []
+
+    q_segments: list[dict] = []
+    d_segments: list[dict] = []
+
+    for run in runs:
+        zs_pair = np.array([float(r["axial_position_nm"]) for r in run], dtype=np.float64)
+        ds_pair = np.array([float(r["d_perp_nm"]) for r in run], dtype=np.float64)
+        z_lo = float(zs_pair.min() - 0.5 * rise)
+        z_hi = float(zs_pair.max() + 0.5 * rise)
+        n_grid = max(8, int(round((z_hi - z_lo) / max(0.1, float(dz_grid_nm)))) + 1)
+        z_grid = np.linspace(z_lo, z_hi, n_grid)
+
+        # Smooth d_perp(z) along this contiguous run (always available even in static self-only mode)
+        finite_d = np.isfinite(ds_pair)
+        if np.any(finite_d):
+            zf = zs_pair[finite_d]
+            df = ds_pair[finite_d]
+            order = np.argsort(zf)
+            zf, df = zf[order], df[order]
+            if len(zf) == 1:
+                d_grid = np.full_like(z_grid, df[0])
+            else:
+                # Gaussian-smoothed or PCHIP monotone interpolation over contiguous pairs
+                from scipy.interpolate import PchipInterpolator
+                # Deduplicate identical z values if any
+                u_z, u_inv = np.unique(zf, return_inverse=True)
+                if len(u_z) == 1:
+                    d_grid = np.full_like(z_grid, float(np.mean(df)))
+                else:
+                    u_d = np.array([float(np.mean(df[u_inv == k])) for k in range(len(u_z))], dtype=np.float64)
+                    interp = PchipInterpolator(u_z, u_d, extrapolate=False)
+                    z_clamped = np.clip(z_grid, u_z[0], u_z[-1])
+                    d_grid = interp(z_clamped)
+            d_segments.append(
+                {
+                    "z_nm": [round(float(v), 4) for v in z_grid],
+                    "d_perp_nm": [round(float(v), 4) for v in d_grid],
+                    "z_lo_nm": round(z_lo, 4),
+                    "z_hi_nm": round(z_hi, 4),
+                    "n_pairs": len(run),
+                }
+            )
+
+        # Smooth bead-level Gaussian-kernel Q_lat(z) along this contiguous run
+        cz_list: list[np.ndarray] = []
+        cq_list: list[np.ndarray] = []
+        for r in run:
+            rk = int(r["axial_rank"])
+            if rk in contact_z_q_by_rank:
+                cz, cq = contact_z_q_by_rank[rk]
+                if len(cz) > 0:
+                    cz_list.append(cz)
+                    cq_list.append(cq)
+        if cz_list:
+            z_all_c = np.concatenate(cz_list)
+            q_all_c = np.concatenate(cq_list)
+            diff = (z_grid[:, None] - z_all_c[None, :]) / sigma_z
+            weights = np.exp(-0.5 * diff * diff)
+            w_sum = np.sum(weights, axis=1)
+            q_grid = np.where(w_sum > 1e-12, (weights @ q_all_c) / np.maximum(w_sum, 1e-12), np.nan)
+            q_grid = np.clip(q_grid, 0.0, 1.0)
+            q_segments.append(
+                {
+                    "z_nm": [round(float(v), 4) for v in z_grid],
+                    "q": [round(float(v), 5) for v in q_grid],
+                    "z_lo_nm": round(z_lo, 4),
+                    "z_hi_nm": round(z_hi, 4),
+                    "n_contacts": int(len(z_all_c)),
+                    "n_pairs": len(run),
+                    "sigma_z_nm": round(sigma_z, 4),
+                }
+            )
+        else:
+            # Fallback if Q_lat exists at pair level without per-bead contacts
+            qs_pair = np.array([float(r["Q_lat"]) for r in run], dtype=np.float64)
+            finite_q = np.isfinite(qs_pair)
+            if np.any(finite_q):
+                zf = zs_pair[finite_q]
+                qf = qs_pair[finite_q]
+                diff = (z_grid[:, None] - zf[None, :]) / (0.55 * rise)
+                weights = np.exp(-0.5 * diff * diff)
+                w_sum = np.sum(weights, axis=1)
+                q_grid = np.clip((weights @ qf) / np.maximum(w_sum, 1e-12), 0.0, 1.0)
+                q_segments.append(
+                    {
+                        "z_nm": [round(float(v), 4) for v in z_grid],
+                        "q": [round(float(v), 5) for v in q_grid],
+                        "z_lo_nm": round(z_lo, 4),
+                        "z_hi_nm": round(z_hi, 4),
+                        "n_contacts": 0,
+                        "n_pairs": len(run),
+                        "sigma_z_nm": round(0.55 * rise, 4),
+                    }
+                )
+
+    return q_segments, d_segments
+
+
+def _identify_cross_gap_boundaries(
+    topology: MicrotubuleTopology,
+    pts: np.ndarray,
+    origin: np.ndarray,
+    axis_unit: np.ndarray,
+    rise_nm: float,
+) -> list[dict]:
+    """Identify all cross-gap boundary pairs (open_boundary interfaces + truncated PF flanking pairs)."""
+    rep = topology.integrity_report
+    est_n = max(1, int(rep.estimated_lattice_pf_count))
+    pf_by_id = {pf.pf_id: pf for pf in topology.protofilaments}
+    slot_to_pf = {pf.slot_idx: pf for pf in topology.protofilaments}
+    rise = float(rise_nm) if (np.isfinite(rise_nm) and rise_nm > 0) else 4.07
+
+    candidates: list[dict] = []
+    seen_pairs: dict[frozenset[int], dict] = {}
+
+    # 1. Whole-PF missing open_boundary interfaces (e.g. G08 PF07-PF09 across missing PF08)
+    for ifc in topology.interfaces:
+        if ifc.kind != "open_boundary":
+            continue
+        pfa = pf_by_id.get(ifc.pf_i)
+        pfb = pf_by_id.get(ifc.pf_j)
+        if pfa is None or pfb is None:
+            continue
+        za = (pts[pfa.monomer_indices] - origin) @ axis_unit
+        zb = (pts[pfb.monomer_indices] - origin) @ axis_unit
+        ov_lo = max(float(za.min()), float(zb.min()))
+        ov_hi = min(float(za.max()), float(zb.max()))
+        if ov_hi <= ov_lo:
+            ov_lo = min(float(za.min()), float(zb.min()))
+            ov_hi = max(float(za.max()), float(zb.max()))
+        absent = [((ifc.slot_i + step) % est_n) + 1 for step in range(1, max(1, int(ifc.missing_slots)) + 1)]
+        rec = {
+            "interface_id": ifc.interface_id,
+            "pf_i": int(ifc.pf_i),
+            "pf_j": int(ifc.pf_j),
+            "absent_pf_ids": absent,
+            "source_kind": "open_boundary",
+            "missing_end": "full",
+            "gap_z_range_nm": [ov_lo - 0.5 * rise, ov_hi + 0.5 * rise],
+        }
+        key = frozenset((rec["pf_i"], rec["pf_j"]))
+        seen_pairs[key] = rec
+        candidates.append(rec)
+
+    # 2. Truncated protofilaments (e.g. G24 PF13 missing +end -> flanking PF12 & PF01)
+    for tr in list(getattr(rep, "truncated_protofilaments", []) or []):
+        slot = int(tr["slot_idx"])
+        pid_tr = int(tr["pf_id"])
+        m_lo, m_hi = float(tr["missing_z_range_nm"][0]), float(tr["missing_z_range_nm"][1])
+        if m_hi - m_lo < 0.5 * rise:
+            continue
+        pf_prev = None
+        for step in range(1, est_n):
+            cand = slot_to_pf.get((slot - step) % est_n)
+            if cand is not None and cand.pf_id != pid_tr:
+                pf_prev = cand
+                break
+        pf_next = None
+        for step in range(1, est_n):
+            cand = slot_to_pf.get((slot + step) % est_n)
+            if cand is not None and cand.pf_id != pid_tr:
+                pf_next = cand
+                break
+        if pf_prev is None or pf_next is None or pf_prev.pf_id == pf_next.pf_id:
+            continue
+        key = frozenset((pf_prev.pf_id, pf_next.pf_id))
+        if key in seen_pairs:
+            existing = seen_pairs[key]
+            if pid_tr not in existing["absent_pf_ids"]:
+                existing["absent_pf_ids"].append(pid_tr)
+            existing["gap_z_range_nm"] = [
+                min(existing["gap_z_range_nm"][0], m_lo),
+                max(existing["gap_z_range_nm"][1], m_hi),
+            ]
+        else:
+            rec = {
+                "interface_id": f"PF{pf_prev.pf_id:02d}-PF{pf_next.pf_id:02d}",
+                "pf_i": int(pf_prev.pf_id),
+                "pf_j": int(pf_next.pf_id),
+                "absent_pf_ids": [pid_tr],
+                "source_kind": "truncated_pf",
+                "missing_end": str(tr.get("missing_end", "plus")),
+                "gap_z_range_nm": [m_lo, m_hi],
+            }
+            seen_pairs[key] = rec
+            candidates.append(rec)
+
+    return candidates
+
+
+def _evaluate_cross_gap_closure(
+    topology: MicrotubuleTopology,
+    pts: np.ndarray,
+    full_coords_nm: Optional[np.ndarray],
+    monomer_atom_indices: Optional[Sequence[np.ndarray]],
+    origin: np.ndarray,
+    axis_unit: np.ndarray,
+    *,
+    rise_nm: float,
+    contact_bank: Optional[NativeContactBank],
+    contact_profile: Optional[ContactCalibrationProfile],
+    dz_grid_nm: float = 0.35,
+    sigma_factor: float = 0.45,
+) -> list[dict]:
+    """Measure de novo cross-gap closure contacts C_new(z) = rho_new(z) / rho_native_ref
+    across missing or truncated protofilament slots.
+    """
+    rise = float(rise_nm) if (np.isfinite(rise_nm) and rise_nm > 0) else 4.07
+    boundaries = _identify_cross_gap_boundaries(topology, pts, origin, axis_unit, rise)
+    if not boundaries or full_coords_nm is None:
+        return []
+
+    mon_bb = monomer_atom_indices
+    if mon_bb is None and contact_bank is not None:
+        mon_bb = contact_bank.monomer_atom_indices
+    if mon_bb is None:
+        return []
+
+    prof = contact_profile or (contact_bank.profile if contact_bank is not None else None)
+    cutoff = float(prof.native_contact_cutoff) if prof is not None else 1.10
+
+    # Reference native lateral contact linear density rho_native_ref (contacts / nm) from user's own baseline
+    mean_native_c = float("nan")
+    if contact_bank is not None:
+        if np.isfinite(contact_bank.mean_native_pair_contacts) and contact_bank.mean_native_pair_contacts > 0:
+            mean_native_c = float(contact_bank.mean_native_pair_contacts)
+        else:
+            lat_cnts = [len(c.r0_nm) for c in contact_bank.lateral_contacts.values() if len(c.r0_nm) > 0]
+            if lat_cnts:
+                mean_native_c = float(np.mean(lat_cnts))
+    else:
+        # Static self-only fallback: measure mean lateral contacts across intact native pairs in current frame
+        self_counts: list[int] = []
+        tree_cache_ref: dict[int, cKDTree] = {}
+        for ifc in topology.interfaces:
+            if ifc.kind != "native_interface":
+                continue
+            for p in ifc.pairs:
+                mi, mj = int(p.monomer_i), int(p.monomer_j)
+                if np.linalg.norm(pts[mj] - pts[mi]) > 10.0:
+                    continue
+                if mi not in tree_cache_ref:
+                    tree_cache_ref[mi] = cKDTree(full_coords_nm[mon_bb[mi]])
+                if mj not in tree_cache_ref:
+                    tree_cache_ref[mj] = cKDTree(full_coords_nm[mon_bb[mj]])
+                hits = tree_cache_ref[mi].query_ball_tree(tree_cache_ref[mj], r=cutoff)
+                n_h = sum(len(bs) for bs in hits)
+                if n_h > 0:
+                    self_counts.append(n_h)
+        if self_counts:
+            mean_native_c = float(np.mean(self_counts))
+
+    rho_native_ref = (mean_native_c / rise) if (np.isfinite(mean_native_c) and mean_native_c > 0) else float("nan")
+    sigma_z = max(0.25, float(sigma_factor) * rise)
+    pf_by_id = {pf.pf_id: pf for pf in topology.protofilaments}
+
+    results: list[dict] = []
+    tree_cache: dict[int, cKDTree] = {}
+
+    for b in boundaries:
+        pfa = pf_by_id.get(b["pf_i"])
+        pfb = pf_by_id.get(b["pf_j"])
+        if pfa is None or pfb is None:
+            continue
+        za_all = (pts[pfa.monomer_indices] - origin) @ axis_unit
+        zb_all = (pts[pfb.monomer_indices] - origin) @ axis_unit
+        raw_lo, raw_hi = float(b["gap_z_range_nm"][0]), float(b["gap_z_range_nm"][1])
+        m_end = b["missing_end"]
+
+        # Select flanking monomers lying inside the gap span (strictly excluding where truncated PF is present)
+        if b["source_kind"] == "open_boundary":
+            mons_a = list(pfa.monomer_indices)
+            mons_b = list(pfb.monomer_indices)
+            grid_lo, grid_hi = raw_lo, raw_hi
+        elif m_end == "plus":
+            z_cut_lo = raw_lo + 0.10 * rise
+            mons_a = [m for m, zm in zip(pfa.monomer_indices, za_all) if float(zm) >= z_cut_lo]
+            mons_b = [m for m, zm in zip(pfb.monomer_indices, zb_all) if float(zm) >= z_cut_lo]
+            max_flank_z = max(
+                [raw_hi]
+                + [float(zm) + 0.5 * rise for zm in za_all if float(zm) >= z_cut_lo]
+                + [float(zm) + 0.5 * rise for zm in zb_all if float(zm) >= z_cut_lo]
+            )
+            grid_lo, grid_hi = raw_lo, max_flank_z
+        elif m_end == "minus":
+            z_cut_hi = raw_hi - 0.10 * rise
+            mons_a = [m for m, zm in zip(pfa.monomer_indices, za_all) if float(zm) <= z_cut_hi]
+            mons_b = [m for m, zm in zip(pfb.monomer_indices, zb_all) if float(zm) <= z_cut_hi]
+            min_flank_z = min(
+                [raw_lo]
+                + [float(zm) - 0.5 * rise for zm in za_all if float(zm) <= z_cut_hi]
+                + [float(zm) - 0.5 * rise for zm in zb_all if float(zm) <= z_cut_hi]
+            )
+            grid_lo, grid_hi = min_flank_z, raw_hi
+        else:
+            mons_a = [m for m, zm in zip(pfa.monomer_indices, za_all) if raw_lo - 0.25 * rise <= float(zm) <= raw_hi + 0.25 * rise]
+            mons_b = [m for m, zm in zip(pfb.monomer_indices, zb_all) if raw_lo - 0.25 * rise <= float(zm) <= raw_hi + 0.25 * rise]
+            grid_lo, grid_hi = raw_lo, raw_hi
+
+        all_contact_z: list[float] = []
+        closure_pairs: list[dict] = []
+        min_gap_d_perp_matched = float("inf")
+        min_gap_d_perp_all = float("inf")
+
+        for ma in mons_a:
+            pa = pts[ma]
+            ia_all = mon_bb[ma]
+            for mb in mons_b:
+                pb = pts[mb]
+                dr = pb - pa
+                dz_ab = float(np.dot(dr, axis_unit))
+                d_perp_ab = float(np.linalg.norm(dr - dz_ab * axis_unit))
+                if d_perp_ab < min_gap_d_perp_all:
+                    min_gap_d_perp_all = d_perp_ab
+                if abs(dz_ab) <= 1.25 * rise and d_perp_ab < min_gap_d_perp_matched:
+                    min_gap_d_perp_matched = d_perp_ab
+                # Generous centroid distance pre-filter (tubulin monomer max radius ~2.8 nm)
+                if float(np.linalg.norm(dr)) > 10.0:
+                    continue
+                if ma not in tree_cache:
+                    tree_cache[ma] = cKDTree(full_coords_nm[ia_all])
+                ib_all = mon_bb[mb]
+                if mb not in tree_cache:
+                    tree_cache[mb] = cKDTree(full_coords_nm[ib_all])
+                hits = tree_cache[ma].query_ball_tree(tree_cache[mb], r=cutoff)
+                n_pair_c = 0
+                for loc_a, loc_bs in enumerate(hits):
+                    if not loc_bs:
+                        continue
+                    ra = full_coords_nm[int(ia_all[loc_a])]
+                    for loc_b in loc_bs:
+                        rb = full_coords_nm[int(ib_all[loc_b])]
+                        mid_c = 0.5 * (ra + rb)
+                        all_contact_z.append(float((mid_c - origin) @ axis_unit))
+                        n_pair_c += 1
+                if n_pair_c >= 3:
+                    mid_m = 0.5 * (pa + pb)
+                    closure_pairs.append(
+                        {
+                            "monomer_i": int(ma),
+                            "monomer_j": int(mb),
+                            "axial_position_nm": float((mid_m - origin) @ axis_unit),
+                            "n_contacts": int(n_pair_c),
+                            "c_new_pair": (
+                                float(n_pair_c / mean_native_c)
+                                if (np.isfinite(mean_native_c) and mean_native_c > 0)
+                                else float("nan")
+                            ),
+                            "d_perp_nm": d_perp_ab,
+                            "pos_i_nm": [float(v) for v in pa],
+                            "pos_j_nm": [float(v) for v in pb],
+                        }
+                    )
+
+        min_gap_d_perp = (
+            min_gap_d_perp_matched
+            if np.isfinite(min_gap_d_perp_matched)
+            else (min_gap_d_perp_all if np.isfinite(min_gap_d_perp_all) else float("nan"))
+        )
+
+        closure_pairs.sort(key=lambda r: r["axial_position_nm"])
+        n_grid = max(8, int(round((grid_hi - grid_lo) / max(0.1, float(dz_grid_nm)))) + 1)
+        z_grid = np.linspace(grid_lo, grid_hi, n_grid)
+        if all_contact_z:
+            cz_arr = np.asarray(all_contact_z, dtype=np.float64)
+            norm_const = 1.0 / (np.sqrt(2.0 * np.pi) * sigma_z)
+            diff = (z_grid[:, None] - cz_arr[None, :]) / sigma_z
+            rho_grid = norm_const * np.sum(np.exp(-0.5 * diff * diff), axis=1)
+            c_new_grid = (
+                rho_grid / rho_native_ref
+                if (np.isfinite(rho_native_ref) and rho_native_ref > 0)
+                else np.zeros_like(rho_grid)
+            )
+        else:
+            rho_grid = np.zeros_like(z_grid)
+            c_new_grid = np.zeros_like(z_grid)
+
+        results.append(
+            {
+                "interface_id": b["interface_id"],
+                "pf_i": int(b["pf_i"]),
+                "pf_j": int(b["pf_j"]),
+                "absent_pf_ids": list(b["absent_pf_ids"]),
+                "source_kind": b["source_kind"],
+                "gap_z_range_nm": [round(grid_lo, 4), round(grid_hi, 4)],
+                "n_closure_contacts": int(len(all_contact_z)),
+                "min_gap_d_perp_nm": round(float(min_gap_d_perp), 4) if np.isfinite(min_gap_d_perp) else float("nan"),
+                "rho_native_ref_per_nm": round(rho_native_ref, 4) if np.isfinite(rho_native_ref) else float("nan"),
+                "c_new_max": round(float(np.max(c_new_grid)), 4) if len(c_new_grid) else 0.0,
+                "closure_profile": {
+                    "z_nm": [round(float(v), 4) for v in z_grid],
+                    "c_new": [round(float(v), 5) for v in c_new_grid],
+                    "rho_per_nm": [round(float(v), 5) for v in rho_grid],
+                    "sigma_z_nm": round(sigma_z, 4),
+                },
+                "closure_pairs": closure_pairs,
+            }
+        )
+
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -483,24 +969,39 @@ def _compute_cross_sections(
     warnings_list: list[str] = []
     z_all = (centroids_nm - origin) @ axis_unit
 
-    # Determine valid overlapping axial range where >= 6 PFs exist
-    pf_z_ranges = []
+    # Determine axial span covering full-length PFs near both minus and plus ends
+    pf_z_ranges: list[tuple[float, float]] = []
+    pf_lens: list[int] = []
     for pf in topology.protofilaments:
         zs = z_all[pf.monomer_indices]
         if len(zs) >= 2:
             pf_z_ranges.append((float(zs.min()), float(zs.max())))
+            pf_lens.append(len(zs))
     if not pf_z_ranges:
         warnings_list.append("No protofilaments of length >= 2 available for cross-section slicing.")
         return [], warnings_list
 
-    z_lo = float(np.percentile([r[0] for r in pf_z_ranges], 20))
-    z_hi = float(np.percentile([r[1] for r in pf_z_ranges], 80))
-    if z_hi - z_lo < 2.0:
-        z_lo = min(r[0] for r in pf_z_ranges)
-        z_hi = max(r[1] for r in pf_z_ranges)
+    max_len = max(pf_lens)
+    full_ranges = [r for r, L in zip(pf_z_ranges, pf_lens) if L >= 0.75 * max_len]
+    if not full_ranges:
+        full_ranges = pf_z_ranges
+
+    z_ov_lo = max(r[0] for r in full_ranges)
+    z_ov_hi = min(r[1] for r in full_ranges)
+    if z_ov_hi - z_ov_lo >= 4.0:
+        margin = min(0.5, 0.1 * (z_ov_hi - z_ov_lo))
+        z_lo, z_hi = z_ov_lo + margin, z_ov_hi - margin
+    else:
+        z_lo = float(np.percentile([r[0] for r in pf_z_ranges], 20))
+        z_hi = float(np.percentile([r[1] for r in pf_z_ranges], 80))
+        if z_hi - z_lo < 2.0:
+            z_lo = min(r[0] for r in pf_z_ranges)
+            z_hi = max(r[1] for r in pf_z_ranges)
+        margin = min(0.3, 0.1 * max(0.0, z_hi - z_lo))
+        z_lo, z_hi = z_lo + margin, z_hi - margin
 
     n_stations = max(3, int(round((z_hi - z_lo) / slice_step_nm)) + 1)
-    z_stations = np.linspace(z_lo + 0.3, z_hi - 0.3, n_stations)
+    z_stations = np.linspace(z_lo, z_hi, n_stations)
 
     # First collect preliminary centers at each z station on global planes
     raw_centers_3d: list[np.ndarray] = []
@@ -534,6 +1035,7 @@ def _compute_cross_sections(
                     e2,
                     ref_radius_nm,
                     coord_s=float(zq),
+                    coord_z=float(zq),
                     slice_mode="global_z",
                 )
             )
@@ -574,8 +1076,8 @@ def _compute_cross_sections(
         if np.dot(tangents[m], axis_unit) < 0:
             tangents[m] = -tangents[m]
 
-    # Parallel Transport Frame (N, B)
-    N_frames, B_frames = build_parallel_transport_frames(c_fit, tangents)
+    # Parallel Transport Frame (N, B) seeded from reference basis e1
+    N_frames, B_frames = build_parallel_transport_frames(c_fit, tangents, ref_e1=e1)
 
     for m in range(len(c_fit)):
         cm = c_fit[m]
@@ -592,6 +1094,7 @@ def _compute_cross_sections(
                 bm,
                 ref_radius_nm,
                 coord_s=float(s_raw[m]),
+                coord_z=float((cm - origin) @ axis_unit),
                 slice_mode="local_ptf",
                 centerline_fit_rmse_nm=fit_rmse,
             )
@@ -608,19 +1111,24 @@ def _evaluate_single_slice(
     ref_radius_nm: float,
     *,
     coord_s: float,
+    coord_z: Optional[float] = None,
     slice_mode: str,
     centerline_fit_rmse_nm: Optional[float] = None,
 ) -> dict:
     """Evaluate 2D ellipse or partial-arc radius ratio on a single cross-section plane."""
     offsets = np.asarray(list(inter_pts.values()), dtype=np.float64).reshape(-1, 3) - center_3d
     xy = np.column_stack((offsets @ n_vec, offsets @ b_vec))
+    z_val = float(coord_z if coord_z is not None else coord_s)
+    raw_r_mean = float(np.mean(np.hypot(xy[:, 0], xy[:, 1]))) if len(xy) > 0 else float("nan")
     base = {
         "s_nm": round(coord_s, 4),
+        "z_nm": round(z_val, 4),
         "slice_coordinate_mode": slice_mode,
         "center_nm": [round(float(v), 4) for v in center_3d],
         "tangent_unit": [round(float(v), 5) for v in tangent_3d],
         "normal_unit": [round(float(v), 5) for v in tangent_3d],
         "n_points": len(inter_pts),
+        "r_mean_nm": raw_r_mean,
         "pf_xy_nm": dict(zip(inter_pts, xy.tolist())),
         "slice_basis": [n_vec.tolist(), b_vec.tolist()],
         "centerline_fit_rmse_nm": round(centerline_fit_rmse_nm, 4) if centerline_fit_rmse_nm is not None else None,
@@ -651,6 +1159,7 @@ def _evaluate_single_slice(
             {
                 "valid_ellipse": False,
                 "azimuthal_coverage_deg": round(cov, 2),
+                "r_mean_nm": float(r_arc_c),
                 "a_nm": float("nan"),
                 "b_nm": float("nan"),
                 "e_memet": float("nan"),
@@ -681,6 +1190,7 @@ def _evaluate_single_slice(
         {
             "valid_ellipse": bool(ell["valid"]),
             "azimuthal_coverage_deg": round(cov, 2),
+            "r_mean_nm": float(r_arc),
             "a_nm": ell["a_nm"],
             "b_nm": ell["b_nm"],
             "ellipse_center_xy_nm": [ell["xc_nm"], ell["yc_nm"]],
@@ -712,6 +1222,8 @@ class FrameGeometryResult:
     warnings: list[str] = field(default_factory=list)
     basis_e1: Optional[list[float]] = None
     basis_e2: Optional[list[float]] = None
+    monomer_centroids_nm: Optional[np.ndarray] = None
+    closure_metrics: list[dict] = field(default_factory=list)
 
 
 def evaluate_frame_geometry(
@@ -724,6 +1236,7 @@ def evaluate_frame_geometry(
     user_baseline: UserReferenceBaseline,
     contact_bank: Optional[NativeContactBank] = None,
     contact_profile: Optional[ContactCalibrationProfile] = None,
+    monomer_atom_indices: Optional[Sequence[np.ndarray]] = None,
     axis_mode: Literal["anchored", "per_frame"] = "anchored",
     slice_mode: Literal["local_ptf", "global_z"] = "local_ptf",
 ) -> FrameGeometryResult:
@@ -753,7 +1266,14 @@ def evaluate_frame_geometry(
         if np.dot(ax, topology.axis_unit @ to_reference) < 0:
             ax = -ax
         axis_unit = ax
-        e1, e2 = make_orthonormal_basis(axis_unit)
+        e1_ref = topology.basis_e1 @ to_reference
+        e1_proj = e1_ref - np.dot(e1_ref, axis_unit) * axis_unit
+        if np.linalg.norm(e1_proj) > 1e-8:
+            e1 = e1_proj / np.linalg.norm(e1_proj)
+            e2 = np.cross(axis_unit, e1)
+            e2 /= np.linalg.norm(e2) + 1e-12
+        else:
+            e1, e2 = make_orthonormal_basis(axis_unit)
         anchor = pts.mean(axis=0)
         pf_c = np.array([pts[pf.monomer_indices].mean(axis=0) for pf in topology.protofilaments])
         pf_xy = np.column_stack([(pf_c - anchor) @ e1, (pf_c - anchor) @ e2])
@@ -915,6 +1435,7 @@ def evaluate_frame_geometry(
     n_native_pairs_sep = 0
     prof = contact_profile or (contact_bank.profile if contact_bank is not None else None)
 
+    ref_mon_rise_nm = float(user_baseline.monomer_rise_nm)
     for ifc in topology.interfaces:
         vi = pf_dir_map[ifc.pf_i]
         vj = pf_dir_map[ifc.pf_j]
@@ -923,8 +1444,12 @@ def evaluate_frame_geometry(
         dtheta_rad = float(abs(pf_rad_tilt_map[ifc.pf_j] - pf_rad_tilt_map[ifc.pf_i]))
 
         pair_rows: list[dict] = []
+        ref_z_by_rank: dict[int, float] = {}
+        contact_z_q_by_rank: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         for p in ifc.pairs:
             pa, pb = pts[p.monomer_i], pts[p.monomer_j]
+            ref_mid = 0.5 * (ref_pts[p.monomer_i] + ref_pts[p.monomer_j])
+            ref_z_by_rank[int(p.axial_rank)] = float((ref_mid - origin) @ axis_unit)
             dr = pb - pa
             dz = float(np.dot(dr, axis_unit))
             dr_perp = dr - dz * axis_unit
@@ -953,9 +1478,14 @@ def evaluate_frame_geometry(
             ):
                 key = (ifc.interface_id, p.axial_rank)
                 if key in contact_bank.lateral_contacts:
-                    q_val, q_hard, n_nat_c = evaluate_contact_q(
-                        full_coords_nm, contact_bank.lateral_contacts[key], contact_bank.profile
+                    pair_contacts = contact_bank.lateral_contacts[key]
+                    q_each, q_val, q_hard, n_nat_c = _evaluate_contact_q_array(
+                        full_coords_nm, pair_contacts, contact_bank.profile
                     )
+                    if n_nat_c > 0:
+                        c_mid = 0.5 * (full_coords_nm[pair_contacts.idx_a] + full_coords_nm[pair_contacts.idx_b])
+                        c_z = (c_mid - origin) @ axis_unit
+                        contact_z_q_by_rank[int(p.axial_rank)] = (c_z, q_each)
                     if np.isfinite(q_val):
                         all_native_q.append(q_val)
                         if contact_bank.profile.reference_Q_mean is not None:
@@ -968,7 +1498,7 @@ def evaluate_frame_geometry(
                 n_native_pairs_total += 1
                 sep_delta = prof.lateral_sep_delta_nm if prof else 1.0
                 warn_delta = prof.lateral_warning_delta_nm if prof else 0.5
-                q_sep = prof.lateral_Q_sep if prof else 0.30
+                q_sep = prof.lateral_Q_sep if prof else 0.10
                 q_warn = prof.lateral_Q_warning if prof else 0.60
 
                 if np.isfinite(q_val):
@@ -1029,6 +1559,17 @@ def evaluate_frame_geometry(
         open_chord_nm = float(np.mean(d_perps)) if (ifc.kind == "open_boundary" and d_perps) else float("nan")
         open_delta_nm = float(np.mean(dd_perps)) if (ifc.kind == "open_boundary" and dd_perps) else float("nan")
 
+        # Continuous bead-level axial Q_lat(z) & smooth d_perp(z) profiles (never bridging across gaps)
+        if ifc.kind == "native_interface":
+            axial_q_profile, axial_d_perp_profile = _build_interface_axial_profiles(
+                pair_rows,
+                ref_z_by_rank,
+                contact_z_q_by_rank,
+                ref_mon_rise_nm,
+            )
+        else:
+            axial_q_profile, axial_d_perp_profile = [], []
+
         interface_metrics.append(
             {
                 "interface_id": ifc.interface_id,
@@ -1050,6 +1591,8 @@ def evaluate_frame_geometry(
                 "n_pairs": len(pair_rows),
                 "n_separated_pairs": sum(1 for r in pair_rows if r["state"] == "separated"),
                 "pairs": pair_rows,
+                "axial_q_profile": axial_q_profile,
+                "axial_d_perp_profile": axial_d_perp_profile,
             }
         )
 
@@ -1157,6 +1700,19 @@ def evaluate_frame_geometry(
     q_long_global = float(np.mean(inter_dimer_qs)) if inter_dimer_qs else float("nan")
     f_long_intact = float(n_inter_intact / max(1, n_inter_total)) if n_inter_total > 0 else float("nan")
 
+    # --- Cross-gap de novo closure contacts across missing / truncated PF slots ---
+    closure_metrics = _evaluate_cross_gap_closure(
+        topology,
+        pts,
+        full_coords_nm,
+        monomer_atom_indices,
+        origin,
+        axis_unit,
+        rise_nm=ref_mon_rise_nm,
+        contact_bank=contact_bank,
+        contact_profile=prof,
+    )
+
     est_n_pf = max(1, topology.integrity_report.estimated_lattice_pf_count)
     summary_card = {
         "frame_idx": frame_idx,
@@ -1185,6 +1741,8 @@ def evaluate_frame_geometry(
         "F_lat_sep": f_lat_sep,
         "Q_long_inter_mean": q_long_global,
         "F_long_intact": f_long_intact,
+        "n_closure_contacts": int(sum(cm["n_closure_contacts"] for cm in closure_metrics)),
+        "C_new_max": float(max((cm["c_new_max"] for cm in closure_metrics), default=0.0)),
     }
 
     return FrameGeometryResult(
@@ -1201,4 +1759,6 @@ def evaluate_frame_geometry(
         warnings=warnings_list,
         basis_e1=e1.tolist(),
         basis_e2=e2.tolist(),
+        monomer_centroids_nm=pts.copy(),
+        closure_metrics=closure_metrics,
     )

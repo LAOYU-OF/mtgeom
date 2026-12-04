@@ -272,7 +272,7 @@ def test_event_statistics_fpr_spike_sustained_and_rebound():
     # 2. Short 2-frame spike (0.2 ns < 1.0 ns persistence) -> rejected!
     dd_sp, q_sp = dd.copy(), q.copy()
     dd_sp[0, 100:102] = 1.6
-    q_sp[0, 100:102] = 0.10
+    q_sp[0, 100:102] = 0.02
     ev_sp, _, _ = detect_separation_events(
         family="lateral_interface", entity_ids=ids, lattice_kinds=kinds, neighbor_map={},
         delta_d_matrix=dd_sp, q_matrix=q_sp, sep_pairs_matrix=None,
@@ -281,11 +281,14 @@ def test_event_statistics_fpr_spike_sustained_and_rebound():
     assert len(ev_sp) == 0
 
     # 3. Sustained separation on interface 0 from frame 100 onward + reversible separation on interface 3 [110..135]
+    #    Plus partial contact retention on interface 5 (Q=0.20 >= 0.10) which must NOT trigger separation!
     dd_ev, q_ev = dd.copy(), q.copy()
     dd_ev[0, 100:] = 1.5
-    q_ev[0, 100:] = 0.10
+    q_ev[0, 100:] = 0.02
     dd_ev[3, 110:135] = 1.4
-    q_ev[3, 110:135] = 0.15
+    q_ev[3, 110:135] = 0.04
+    dd_ev[5, 110:160] = 1.5
+    q_ev[5, 110:160] = 0.20
     evs, _, prov = detect_separation_events(
         family="lateral_interface", entity_ids=ids, lattice_kinds=kinds, neighbor_map={},
         delta_d_matrix=dd_ev, q_matrix=q_ev, sep_pairs_matrix=None,
@@ -295,6 +298,7 @@ def test_event_statistics_fpr_spike_sustained_and_rebound():
     assert ids[0] in by_ent and by_ent[ids[0]].rebound_detected is False
     assert abs(by_ent[ids[0]].t_onset_ns - 10.0) <= 0.2
     assert ids[3] in by_ent and by_ent[ids[3]].rebound_detected is True
+    assert ids[5] not in by_ent
     assert prov["n_total_tests"] > 0
 
 

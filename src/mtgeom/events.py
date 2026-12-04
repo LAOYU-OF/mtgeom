@@ -55,8 +55,8 @@ class DetectedEvent:
     p_value: float
     q_bh: float
     q_by: float
-    statistically_significant_bh: bool
-    statistically_significant_by: bool
+    statistically_significant_bh: Optional[bool]
+    statistically_significant_by: Optional[bool]
     rebound_detected: bool
     propagated_to_neighbor: bool
     testing_family_size: int
@@ -226,16 +226,128 @@ def detect_separation_events(
     q_matrix: Optional[np.ndarray],  # shape (N_entities, N_frames), [0,1] or None
     sep_pairs_matrix: Optional[np.ndarray],  # shape (N_entities, N_frames), int counts
     times_ns: np.ndarray,
-    ref_start_idx: int,
-    ref_end_idx: int,
+    ref_start_idx: Optional[int] = None,
+    ref_end_idx: Optional[int] = None,
     delta_warn_nm: float = 0.50,
     delta_sep_nm: float = 1.00,
-    q_sep: float = 0.30,
+    q_sep: float = 0.10,
     fdr_alpha: float = 0.05,
     min_persistence_ns: float = 1.0,
-) -> tuple[list[DetectedEvent], ReferenceWindowDiagnostics, dict]:
-    """Run block-averaged BH-FDR & BY event detection on a clearly defined testing family."""
+) -> tuple[list[DetectedEvent], Optional[ReferenceWindowDiagnostics], dict]:
+    """Detect separation events via either:
+    - Pure physical dual-threshold + persistence gating (when `ref_start_idx`/`ref_end_idx` are None), OR
+    - Autocorrelation-aware block-averaged BH-FDR & BY-FDR testing against an explicit reference window.
+    """
     n_ent, n_frames = delta_d_matrix.shape
+
+    # --- Branch A: Pure physical persistence mode (no reference window supplied) ---
+    if ref_start_idx is None or ref_end_idx is None:
+        if n_ent == 0 or n_frames == 0:
+            return [], None, {
+                "family": family,
+                "detection_mode": "physical_persistence",
+                "n_entities": n_ent,
+                "n_tests": 0,
+                "n_total_tests": 0,
+                "fdr_method": None,
+                "persistence_gate_ns": float(min_persistence_ns),
+                "physical_thresholds": {
+                    "delta_warn_nm": delta_warn_nm,
+                    "delta_sep_nm": delta_sep_nm,
+                    "q_sep": q_sep,
+                },
+            }
+
+        dt_ns = float(np.median(np.diff(times_ns))) if len(times_ns) > 1 else 0.1
+        pers_frames = max(1, int(np.ceil(min_persistence_ns / max(dt_ns, 1e-6))))
+        raw_cands: list[dict] = []
+        active_entities: set[str] = set()
+
+        for ei in range(n_ent):
+            dd = delta_d_matrix[ei]
+            qv = q_matrix[ei] if q_matrix is not None else None
+            if qv is not None and np.any(np.isfinite(qv)):
+                phys_sep = (dd >= delta_sep_nm) & (qv < q_sep)
+            else:
+                phys_sep = dd >= delta_sep_nm
+
+            i = 0
+            while i < n_frames:
+                if not phys_sep[i]:
+                    i += 1
+                    continue
+                j = i
+                while j < n_frames and phys_sep[j]:
+                    j += 1
+                run_len = j - i
+                run_dur_ns = float(times_ns[j - 1] - times_ns[i] + dt_ns)
+                if run_len >= pers_frames or run_dur_ns >= min_persistence_ns:
+                    rebound = bool(j < n_frames and np.any(~phys_sep[j:]))
+                    peak_dd = float(np.nanmax(dd[i:j]))
+                    min_q = float(np.nanmin(qv[i:j])) if (qv is not None and np.any(np.isfinite(qv[i:j]))) else float("nan")
+                    max_sep_pairs = int(np.max(sep_pairs_matrix[ei, i:j])) if sep_pairs_matrix is not None else 1
+                    raw_cands.append(
+                        {
+                            "entity_id": entity_ids[ei],
+                            "lattice_kind": lattice_kinds[ei],
+                            "t_onset_ns": float(times_ns[i]),
+                            "t_end_ns": float(times_ns[j - 1]),
+                            "duration_ns": run_dur_ns,
+                            "peak_delta_nm": peak_dd,
+                            "min_Q": min_q,
+                            "max_sep_pairs": max_sep_pairs,
+                            "rebound": rebound,
+                        }
+                    )
+                    active_entities.add(entity_ids[ei])
+                i = j
+
+        phys_events: list[DetectedEvent] = []
+        for idx_ev, cand in enumerate(raw_cands):
+            eid = cand["entity_id"]
+            prop = any(nb in active_entities for nb in neighbor_map.get(eid, []))
+            phys_events.append(
+                DetectedEvent(
+                    event_id=f"{family[:3].upper()}_{idx_ev + 1:03d}",
+                    family=family,
+                    entity_id=eid,
+                    lattice_kind=cand["lattice_kind"],
+                    t_onset_ns=round(cand["t_onset_ns"], 4),
+                    t_onset_ci_low_ns=float("nan"),
+                    t_onset_ci_high_ns=float("nan"),
+                    t_end_ns=round(cand["t_end_ns"], 4),
+                    duration_ns=round(cand["duration_ns"], 4),
+                    peak_delta_nm=round(cand["peak_delta_nm"], 4),
+                    min_Q=round(cand["min_Q"], 4) if np.isfinite(cand["min_Q"]) else float("nan"),
+                    max_continuous_separated_pairs=cand["max_sep_pairs"],
+                    p_value=float("nan"),
+                    q_bh=float("nan"),
+                    q_by=float("nan"),
+                    statistically_significant_bh=None,
+                    statistically_significant_by=None,
+                    rebound_detected=cand["rebound"],
+                    propagated_to_neighbor=prop,
+                    testing_family_size=0,
+                )
+            )
+
+        phys_prov = {
+            "family": family,
+            "detection_mode": "physical_persistence",
+            "n_entities": n_ent,
+            "n_tests": 0,
+            "n_total_tests": 0,
+            "fdr_method": None,
+            "persistence_gate_ns": float(min_persistence_ns),
+            "physical_thresholds": {
+                "delta_warn_nm": delta_warn_nm,
+                "delta_sep_nm": delta_sep_nm,
+                "q_sep": q_sep,
+            },
+        }
+        return phys_events, None, phys_prov
+
+    # --- Branch B: Reference-window autocorrelation-aware block-averaged BH-FDR & BY-FDR mode ---
     diag = check_reference_window_stationarity(
         delta_d_matrix,
         times_ns,
@@ -244,7 +356,12 @@ def detect_separation_events(
         min_persistence_ns=min_persistence_ns,
     )
     if n_ent == 0 or n_frames == 0:
-        return [], diag, {"family": family, "n_tests": 0, "fdr_alpha": fdr_alpha}
+        return [], diag, {
+            "family": family,
+            "detection_mode": "ref_window_fdr",
+            "n_tests": 0,
+            "fdr_alpha": fdr_alpha,
+        }
 
     bsize = diag.block_size_frames
     dt_ns = diag.dt_ns
@@ -397,6 +514,7 @@ def detect_separation_events(
 
     provenance = {
         "family": family,
+        "detection_mode": "ref_window_fdr",
         "testing_family_definition": f"single_trajectory x {family} x {n_ent}_entities x {n_post_blocks}_post_ref_blocks",
         "n_entities": n_ent,
         "n_post_ref_blocks": n_post_blocks,

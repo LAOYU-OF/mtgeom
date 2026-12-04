@@ -55,7 +55,7 @@ class ContactCalibrationProfile:
     lateral_warning_delta_nm: float = 0.50
     lateral_sep_delta_nm: float = 1.00
     lateral_Q_warning: float = 0.60
-    lateral_Q_sep: float = 0.30
+    lateral_Q_sep: float = 0.10
     long_warning_delta_nm: float = 1.00
     long_sep_delta_nm: float = 1.50
     long_Q_sep: float = 0.30
@@ -110,6 +110,7 @@ def default_contact_profile(
             reference_Q_mean=reference_Q_mean,
             reference_Q_std=reference_Q_std,
             calibration_profile="CG_BB_1.10nm_v6.1",
+            lateral_sep_delta_nm=1.10,
         )
     raise ValueError(f"Unsupported resolution '{resolution}'. Expected 'AA' or 'CG'.")
 

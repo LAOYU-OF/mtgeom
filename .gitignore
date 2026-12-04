@@ -18,6 +18,7 @@ chimerax_bundle/*.egg-info/
 htmlcov/
 
 # Local validation & user simulation outputs
+test_run_*/
 validation_outputs/
 demo_output/
 scripts/run_real_calibration.py

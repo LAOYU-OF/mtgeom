@@ -71,8 +71,20 @@ class AnalysisResult:
     final_coords_nm: Optional[np.ndarray] = None
 
 
-def trajectory_graph_results(structure, topology, frame_results, diagnostics):
-    graph_persistence = max(1, int(np.ceil(diagnostics.persistence_gate_ns / max(diagnostics.dt_ns, 1e-6))))
+def trajectory_graph_results(
+    structure,
+    topology,
+    frame_results,
+    diagnostics,
+    *,
+    min_persistence_ns: float = 1.0,
+):
+    if diagnostics is not None:
+        graph_persistence = max(1, int(np.ceil(diagnostics.persistence_gate_ns / max(diagnostics.dt_ns, 1e-6))))
+    else:
+        times = np.array([fr.time_ns for fr in frame_results], dtype=np.float64)
+        dt_ns = float(np.median(np.diff(times))) if len(times) > 1 else 1.0
+        graph_persistence = max(1, int(np.ceil(min_persistence_ns / max(dt_ns, 1e-6))))
     analyzer = DynamicConnectivityAnalyzer(
         len(structure.monomers),
         [m.subunit_type for m in structure.monomers],
@@ -102,19 +114,15 @@ def _build_interface_neighbors(topology: MicrotubuleTopology) -> dict[str, list[
 def _parse_ref_window(
     ref_window: Optional[tuple[float, float] | str],
     times_ns: np.ndarray,
-) -> tuple[int, int, Optional[str]]:
-    """Resolve reference window [start_idx, end_idx) in frame indices."""
+) -> tuple[Optional[int], Optional[int], Optional[str]]:
+    """Resolve optional equilibrium reference window [start_idx, end_idx) in frame indices.
+
+    When `ref_window is None`, returns (None, None, None) so the pipeline uses pure physical
+    dual-threshold + persistence event gating without fabricating a provisional reference window.
+    """
     n = len(times_ns)
-    if n == 0:
-        return 0, 0, None
-    if ref_window is None:
-        end_idx = max(1, min(n, max(6, n // 5)))
-        warn = (
-            "No explicit --ref-window specified; using initial frames "
-            f"[0, {end_idx}) ({times_ns[0]:.3f}-{times_ns[end_idx - 1]:.3f} ns) as provisional reference window. "
-            "Verify stationarity diagnostics or supply --ref-window explicitly."
-        )
-        return 0, end_idx, warn
+    if n == 0 or ref_window is None:
+        return None, None, None
 
     if isinstance(ref_window, str):
         parts = ref_window.replace("ns", "").split(":")
@@ -325,8 +333,10 @@ def write_outputs(
                     "frame_idx": fr.frame_idx,
                     "time_ns": fr.time_ns,
                     "s_nm": sm["s_nm"],
+                    "z_nm": sm.get("z_nm", sm["s_nm"]),
                     "slice_coordinate_mode": sm["slice_coordinate_mode"],
                     "n_points": sm["n_points"],
+                    "r_mean_nm": sm.get("r_mean_nm"),
                     "valid_ellipse": sm["valid_ellipse"],
                     "azimuthal_coverage_deg": sm["azimuthal_coverage_deg"],
                     "a_nm": sm["a_nm"],
@@ -451,7 +461,8 @@ def analyze_static(
         ref_struct = reference_for_target(struct, ref_struct)
         ref_centroids = compute_monomer_centroids(ref_struct)
         sub_types = [m.subunit_type for m in ref_struct.monomers]
-        topo = analyze_stage0_topology(ref_centroids, sub_types)
+        mon_labels = [m.segid or m.chain_id or m.label for m in ref_struct.monomers]
+        topo = analyze_stage0_topology(ref_centroids, sub_types, monomer_labels=mon_labels)
         user_bl = build_user_reference_baseline(
             topo,
             ref_struct,
@@ -464,7 +475,8 @@ def analyze_static(
     else:
         target_centroids = compute_monomer_centroids(struct)
         sub_types = [m.subunit_type for m in struct.monomers]
-        topo = analyze_stage0_topology(target_centroids, sub_types)
+        mon_labels = [m.segid or m.chain_id or m.label for m in struct.monomers]
+        topo = analyze_stage0_topology(target_centroids, sub_types, monomer_labels=mon_labels)
         user_bl = build_user_reference_baseline(
             topo,
             struct,
@@ -483,6 +495,7 @@ def analyze_static(
         user_baseline=user_bl,
         contact_bank=contact_bank,
         contact_profile=prof,
+        monomer_atom_indices=[m.atom_indices for m in struct.monomers],
         axis_mode=axis_mode,
         slice_mode=slice_mode,
     )
@@ -583,7 +596,10 @@ def analyze_trajectory(
         ref_struct = reference_for_target(struct, ref_struct)
         ref_coords_nm = ref_struct.coords_nm
         ref_centroids = compute_monomer_centroids(ref_struct)
-        topo = analyze_stage0_topology(ref_centroids, [m.subunit_type for m in ref_struct.monomers])
+        ref_labels = [m.segid or m.chain_id or m.label for m in ref_struct.monomers]
+        topo = analyze_stage0_topology(
+            ref_centroids, [m.subunit_type for m in ref_struct.monomers], monomer_labels=ref_labels
+        )
         user_bl = build_user_reference_baseline(
             topo,
             ref_struct,
@@ -594,7 +610,8 @@ def analyze_trajectory(
     else:
         ref_coords_nm = reader.read_frame_nm(ref_frame)
         ref_centroids = compute_monomer_centroids(struct, coords_nm=ref_coords_nm)
-        topo = analyze_stage0_topology(ref_centroids, sub_types)
+        mon_labels = [m.segid or m.chain_id or m.label for m in struct.monomers]
+        topo = analyze_stage0_topology(ref_centroids, sub_types, monomer_labels=mon_labels)
         user_bl = build_user_reference_baseline(
             topo,
             struct,
@@ -608,6 +625,7 @@ def analyze_trajectory(
     if timeline_arr is None and (not np.isfinite(dt_ns_fallback) or dt_ns_fallback <= 0):
         raise ValueError("The frame interval must be finite and positive when no timeline is supplied.")
 
+    mon_bb_indices = [m.atom_indices for m in struct.monomers]
     frame_results: list[FrameGeometryResult] = []
     times_list: list[float] = []
     for fi, coords_nm in reader.iter_frames_nm(
@@ -627,6 +645,7 @@ def analyze_trajectory(
             user_baseline=user_bl,
             contact_bank=contact_bank,
             contact_profile=prof,
+            monomer_atom_indices=mon_bb_indices,
             axis_mode=axis_mode,
             slice_mode=slice_mode,
         )
@@ -641,42 +660,43 @@ def analyze_trajectory(
     times_ns = np.asarray(times_list, dtype=np.float64)
     ref_s, ref_e, ref_warn = _parse_ref_window(ref_window, times_ns)
 
-    # Calibrate reference_Q_mean & reference_Q_std from the reference window if not already set
-    if prof.reference_Q_mean is None or prof.reference_Q_std is None:
-        ref_q_lat = [
-            p["Q_lat"]
-            for fr in frame_results[ref_s:ref_e]
-            for im in fr.interface_metrics
-            if im["kind"] == "native_interface"
-            for p in im["pairs"]
-            if np.isfinite(p["Q_lat"])
-        ]
-        if ref_q_lat:
-            prof.reference_Q_mean = float(np.mean(ref_q_lat))
-            prof.reference_Q_std = float(np.std(ref_q_lat, ddof=1)) if len(ref_q_lat) > 1 else 0.0
-            prof.calibration_profile = f"{prof.contact_definition}_ref_window_calibrated"
-    if prof.reference_Q_long_mean is None or prof.reference_Q_long_std is None:
-        ref_q_long = [
-            lp["Q_long"]
-            for fr in frame_results[ref_s:ref_e]
-            for lp in fr.longitudinal_metrics
-            if lp["kind"] == "inter-dimer" and np.isfinite(lp["Q_long"])
-        ]
-        if ref_q_long:
-            prof.reference_Q_long_mean = float(np.mean(ref_q_long))
-            prof.reference_Q_long_std = float(np.std(ref_q_long, ddof=1)) if len(ref_q_long) > 1 else 0.0
+    # Calibrate reference_Q_mean & reference_Q_std ONLY when an explicit reference window was supplied
+    if ref_s is not None and ref_e is not None:
+        if prof.reference_Q_mean is None or prof.reference_Q_std is None:
+            ref_q_lat = [
+                p["Q_lat"]
+                for fr in frame_results[ref_s:ref_e]
+                for im in fr.interface_metrics
+                if im["kind"] == "native_interface"
+                for p in im["pairs"]
+                if np.isfinite(p["Q_lat"])
+            ]
+            if ref_q_lat:
+                prof.reference_Q_mean = float(np.mean(ref_q_lat))
+                prof.reference_Q_std = float(np.std(ref_q_lat, ddof=1)) if len(ref_q_lat) > 1 else 0.0
+                prof.calibration_profile = f"{prof.contact_definition}_ref_window_calibrated"
+        if prof.reference_Q_long_mean is None or prof.reference_Q_long_std is None:
+            ref_q_long = [
+                lp["Q_long"]
+                for fr in frame_results[ref_s:ref_e]
+                for lp in fr.longitudinal_metrics
+                if lp["kind"] == "inter-dimer" and np.isfinite(lp["Q_long"])
+            ]
+            if ref_q_long:
+                prof.reference_Q_long_mean = float(np.mean(ref_q_long))
+                prof.reference_Q_long_std = float(np.std(ref_q_long, ddof=1)) if len(ref_q_long) > 1 else 0.0
 
-    # Back-populate delta_Q and Z_Q across all frames cleanly
-    for fr in frame_results:
-        for im in fr.interface_metrics:
-            for p in im["pairs"]:
-                if np.isfinite(p["Q_lat"]):
-                    if prof.reference_Q_mean is not None:
-                        p["delta_Q_lat"] = float(p["Q_lat"] - prof.reference_Q_mean)
-                    p["Z_Q_lat"] = prof.standardize_q(p["Q_lat"], kind="lateral")
-        q_m = fr.summary_card["Q_lat_mean"]
-        if np.isfinite(q_m):
-            fr.summary_card["Z_Q_lat_mean"] = prof.standardize_q(q_m, kind="lateral")
+        # Back-populate delta_Q and Z_Q across all frames cleanly
+        for fr in frame_results:
+            for im in fr.interface_metrics:
+                for p in im["pairs"]:
+                    if np.isfinite(p["Q_lat"]):
+                        if prof.reference_Q_mean is not None:
+                            p["delta_Q_lat"] = float(p["Q_lat"] - prof.reference_Q_mean)
+                        p["Z_Q_lat"] = prof.standardize_q(p["Q_lat"], kind="lateral")
+            q_m = fr.summary_card["Q_lat_mean"]
+            if np.isfinite(q_m):
+                fr.summary_card["Z_Q_lat_mean"] = prof.standardize_q(q_m, kind="lateral")
 
     # Event detection: Lateral interface family
     native_ifcs = [ifc for ifc in topo.interfaces if ifc.kind == "native_interface"]
@@ -712,7 +732,7 @@ def analyze_trajectory(
         fdr_alpha=fdr_alpha,
         min_persistence_ns=min_persistence_ns,
     )
-    if ref_warn:
+    if ref_warn and ref_diag is not None:
         ref_diag.warnings.insert(0, ref_warn)
 
     # Event detection: Longitudinal inter-dimer family
@@ -749,7 +769,9 @@ def analyze_trajectory(
         )
 
     # Dynamic connectivity graph G(t) with persistence matching event gate
-    graph_results = trajectory_graph_results(struct, topo, frame_results, ref_diag)
+    graph_results = trajectory_graph_results(
+        struct, topo, frame_results, ref_diag, min_persistence_ns=min_persistence_ns
+    )
 
     res = AnalysisResult(
         mode="trajectory",

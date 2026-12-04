@@ -192,7 +192,7 @@ def _parse_pdb_atoms(path: Path) -> tuple[list[dict], Optional[np.ndarray]]:
                 z = float(line[46:54])
             except ValueError:
                 continue
-            segid = line[72:76].strip() if len(line) >= 76 else ""
+            segid = line[72:76].strip() if len(line) > 72 else ""
 
             cur_key = (chain_id, segid)
             if atoms:

@@ -230,21 +230,26 @@ def _get_or_build_ref_state(
         ref_struct = reference_for_target(tmpl_struct, ref_struct)
         ref_cents = compute_monomer_centroids(ref_struct)
         sub_types = [m.subunit_type for m in ref_struct.monomers]
-        topo = analyze_stage0_topology(ref_cents, sub_types)
+        ref_labels = [m.segid or m.chain_id or m.label for m in ref_struct.monomers]
+        topo = analyze_stage0_topology(ref_cents, sub_types, monomer_labels=ref_labels)
         bl = build_user_reference_baseline(topo, ref_struct, reference_source="external_user_ref")
         contact_bank = build_native_contact_bank(ref_struct, topo, prof)
         has_ref = True
     elif num_cs > 1:
+        tmpl_struct = _with_file_segment_ids(tmpl_struct)
         ref_cents = compute_monomer_centroids(tmpl_struct)
         sub_types = [m.subunit_type for m in tmpl_struct.monomers]
-        topo = analyze_stage0_topology(ref_cents, sub_types)
+        mon_labels = [m.segid or m.chain_id or m.label for m in tmpl_struct.monomers]
+        topo = analyze_stage0_topology(ref_cents, sub_types, monomer_labels=mon_labels)
         bl = build_user_reference_baseline(topo, tmpl_struct, reference_source="trajectory_ref_frame")
         contact_bank = build_native_contact_bank(tmpl_struct, topo, prof)
         has_ref = True
     else:
+        tmpl_struct = _with_file_segment_ids(tmpl_struct)
         ref_cents = compute_monomer_centroids(tmpl_struct)
         sub_types = [m.subunit_type for m in tmpl_struct.monomers]
-        topo = analyze_stage0_topology(ref_cents, sub_types)
+        mon_labels = [m.segid or m.chain_id or m.label for m in tmpl_struct.monomers]
+        topo = analyze_stage0_topology(ref_cents, sub_types, monomer_labels=mon_labels)
         bl = build_user_reference_baseline(topo, tmpl_struct, reference_source="self_structure_only")
         contact_bank = None
         has_ref = False
@@ -285,13 +290,17 @@ def analyze_chimerax_structure(
     if ref_struct is not None:
         ref_struct = reference_for_target(struct, ref_struct)
         ref_cents = compute_monomer_centroids(ref_struct)
-        topo = analyze_stage0_topology(ref_cents, [m.subunit_type for m in ref_struct.monomers])
+        ref_labels = [m.segid or m.chain_id or m.label for m in ref_struct.monomers]
+        topo = analyze_stage0_topology(
+            ref_cents, [m.subunit_type for m in ref_struct.monomers], monomer_labels=ref_labels
+        )
         bl = build_user_reference_baseline(topo, ref_struct, reference_source="external_user_ref")
         contact_bank = build_native_contact_bank(ref_struct, topo, prof)
         cents = compute_monomer_centroids(struct)
     else:
         cents = compute_monomer_centroids(struct)
-        topo = analyze_stage0_topology(cents, sub_types)
+        mon_labels = [m.segid or m.chain_id or m.label for m in struct.monomers]
+        topo = analyze_stage0_topology(cents, sub_types, monomer_labels=mon_labels)
         bl = build_user_reference_baseline(topo, struct, reference_source="self_structure_only")
         contact_bank = None
 
@@ -551,39 +560,40 @@ def export_chimerax_full_trajectory(
     times_sel = np.array([fr.time_ns for fr in frame_results], dtype=np.float64)
     ref_start_idx, ref_end_idx, rw_warn = _parse_ref_window(ref_window, times_sel)
 
-    # Calibrate reference Q distribution on the reference window & populate Z_Q
-    ref_q_lat = [
-        p["Q_lat"]
-        for fr in frame_results[ref_start_idx:ref_end_idx]
-        for im in fr.interface_metrics
-        if im["kind"] == "native_interface"
-        for p in im["pairs"]
-        if np.isfinite(p["Q_lat"])
-    ]
-    ref_q_long = [
-        lp["Q_long"]
-        for fr in frame_results[ref_start_idx:ref_end_idx]
-        for lp in fr.longitudinal_metrics
-        if lp["kind"] == "inter-dimer" and np.isfinite(lp["Q_long"])
-    ]
-    if ref_q_lat:
-        prof.reference_Q_mean = float(np.mean(ref_q_lat))
-        prof.reference_Q_std = float(np.std(ref_q_lat, ddof=1)) if len(ref_q_lat) > 1 else 0.05
-        prof.calibration_profile = f"{prof.contact_definition}_ref_window_calibrated"
-    if ref_q_long:
-        prof.reference_Q_long_mean = float(np.mean(ref_q_long))
-        prof.reference_Q_long_std = float(np.std(ref_q_long, ddof=1)) if len(ref_q_long) > 1 else 0.05
+    # Calibrate reference Q distribution ONLY when an explicit reference window was supplied
+    if ref_start_idx is not None and ref_end_idx is not None:
+        ref_q_lat = [
+            p["Q_lat"]
+            for fr in frame_results[ref_start_idx:ref_end_idx]
+            for im in fr.interface_metrics
+            if im["kind"] == "native_interface"
+            for p in im["pairs"]
+            if np.isfinite(p["Q_lat"])
+        ]
+        ref_q_long = [
+            lp["Q_long"]
+            for fr in frame_results[ref_start_idx:ref_end_idx]
+            for lp in fr.longitudinal_metrics
+            if lp["kind"] == "inter-dimer" and np.isfinite(lp["Q_long"])
+        ]
+        if ref_q_lat:
+            prof.reference_Q_mean = float(np.mean(ref_q_lat))
+            prof.reference_Q_std = float(np.std(ref_q_lat, ddof=1)) if len(ref_q_lat) > 1 else 0.05
+            prof.calibration_profile = f"{prof.contact_definition}_ref_window_calibrated"
+        if ref_q_long:
+            prof.reference_Q_long_mean = float(np.mean(ref_q_long))
+            prof.reference_Q_long_std = float(np.std(ref_q_long, ddof=1)) if len(ref_q_long) > 1 else 0.05
 
-    for fr in frame_results:
-        for im in fr.interface_metrics:
-            for p in im["pairs"]:
-                qv = p["Q_lat"]
-                if np.isfinite(qv) and prof.reference_Q_mean is not None:
-                    p["delta_Q_lat"] = float(qv - prof.reference_Q_mean)
-                    p["Z_Q_lat"] = prof.standardize_q(qv, kind="lateral")
-        qm = fr.summary_card.get("Q_lat_mean")
-        if qm is not None and np.isfinite(qm):
-            fr.summary_card["Z_Q_lat_mean"] = prof.standardize_q(float(qm), kind="lateral")
+        for fr in frame_results:
+            for im in fr.interface_metrics:
+                for p in im["pairs"]:
+                    qv = p["Q_lat"]
+                    if np.isfinite(qv) and prof.reference_Q_mean is not None:
+                        p["delta_Q_lat"] = float(qv - prof.reference_Q_mean)
+                        p["Z_Q_lat"] = prof.standardize_q(qv, kind="lateral")
+            qm = fr.summary_card.get("Q_lat_mean")
+            if qm is not None and np.isfinite(qm):
+                fr.summary_card["Z_Q_lat_mean"] = prof.standardize_q(float(qm), kind="lateral")
 
     # Event detection (lateral + longitudinal inter-dimer)
     native_ifcs = [ifc for ifc in topo.interfaces if ifc.kind == "native_interface"]
@@ -627,9 +637,11 @@ def export_chimerax_full_trajectory(
         fdr_alpha=fdr_alpha,
         min_persistence_ns=min_persistence_ns,
     )
-    if rw_warn:
+    if rw_warn and ref_diag is not None:
         ref_diag.warnings.insert(0, rw_warn)
-    graph_results = trajectory_graph_results(state.template_struct, topo, frame_results, ref_diag)
+    graph_results = trajectory_graph_results(
+        state.template_struct, topo, frame_results, ref_diag, min_persistence_ns=min_persistence_ns
+    )
 
     # Longitudinal inter-dimer events (exact match to pipeline.analyze_trajectory)
     inter_lps = [lp for lp in topo.longitudinal_pairs if lp.kind == "inter-dimer"]
