@@ -4,8 +4,8 @@ build-backend = "chimerax.bundle_builder.cx_pep517"
 
 [project]
 name = "ChimeraX-mtgeom"
-version = "0.6.3"
-description = "Microtubule protofilament 3D geometry, integrity, and instability analysis (mtgeom v6.1)."
+version = "0.6.4"
+description = "Microtubule protofilament 3D geometry, integrity, and instability analysis."
 authors = [{ name = "mtgeom developers" }]
 license = "MIT"
 dynamic = ["requires-python", "classifiers"]
@@ -39,4 +39,4 @@ synopsis = "Export full trajectory or static CSV/JSON tables, publication figure
 
 [tool.chimerax.tool."mtgeom"]
 category = "Structure Analysis"
-synopsis = "Interactive microtubule geometry & disassembly inspector (mtgeom v6.1)"
+synopsis = "Interactive microtubule geometry & disassembly inspector"

@@ -1,14 +1,16 @@
-# `mtgeom` — 微管三维几何、完整性与解离动力学分析工具（v0.6.3）
+# `mtgeom` — 微管三维几何、完整性与界面损失率分析工具（v0.6.4）
 
 [English](README.md) | [简体中文](README_zh.md)
 
-**`mtgeom`** 是一套面向科研人员的微管（Microtubule）三维原丝几何与结构失稳分析工具集，同时提供 **Python 包**、**命令行工具（CLI）** 和 **UCSF ChimeraX 原生交互插件**。
+> **版本与维护说明（v0.6.4）：** 当前阶段专注于 **UCSF ChimeraX 插件（`ChimeraX-mtgeom`）** 的修复与完善；**独立 Python 包与命令行端暂缓更新，Python 安装包（`.whl`）下载已暂时关闭**（已从 GitHub Releases 下架）。请使用下方自包含的 ChimeraX 插件安装包。
+
+**`mtgeom`** 是一套面向科研人员的微管（Microtubule）三维原丝几何、界面损失率（ILR）与结构失稳分析工具，当前以 **UCSF ChimeraX 原生交互插件** 形式维护发布。
 
 工具同时兼容 **静态单帧结构**（`PDB`、`mmCIF`、`GRO`）与 **MD 分子动力学轨迹**（`DCD`、`XTC`），原生支持 **全原子（`CA`）** 与 **Martini 粗粒化（`BB`）** 体系，并针对 **完整 13 原丝微管** 与 **不完整微管**（缺整根原丝、截断原丝、原丝内部单体空洞、$<180^\circ$ 小弧片、参差末端）分别提供稳健算法。
 
 ---
 
-## 核心特性（v0.6.3）
+## 核心特性（v0.6.4）
 
 - **Stage 0 微管完整性体检与规范拓扑识别**：
   - 防短管 PCA $90^\circ$ 翻转的共识定轴与稳健拟圆（仅对 $<180^\circ$ 小弧片启用软半径护栏）；
@@ -29,38 +31,28 @@
   - 默认 `ref_window=None` 采用**纯物理双阈值 + $\ge 1.0\text{ ns}$ 持久门控**，避免将位置限制平衡期（NVT/NPT）误作无约束热涨落基线导致方差偏低；若显式提供无约束平衡参考窗 `--ref-window START:END`，则自动启用平稳性漂移检验、$\tau_{\text{corr}}$ 块平均、**BH-FDR（$q<0.05$）** / **BY** 检验及起裂置信区间。
 - **严格仅保留用户参考基线**：
   - 不内置任何个人模型或人工理想晶格基线；参考半径、参考界面间距与原生接触库均严格提取自用户 `--ref` 结构、轨迹参考帧/平衡窗或单帧纯几何自身（`self_structure_only`），附 11 项溯源元数据。
-- **6 张出版级中英文双语科研图 + UCSF ChimeraX 原生插件**：
-  - 全面升级 `S1`–`C1`（300 DPI `PNG` + 可编辑矢量 `PDF`，支持 `--lang en|zh`，`★ Seam` 固定置顶于 12 点钟 / 第 1 行），覆盖三截面环图与闭合连线（`S1`）、正交虚实线 3D 简图 + 连续 $Q_{\text{lat}}(z)$ / $C_{\text{new}}(z)$（`S2`）、合并甘特事件总览（`T1`）、同对分离青框 + 跨缺口闭合联排时空图（`T2`）、正端外翻/径向位移 + 双向末态柱图（`T3`）及 $2\times 2$ 多轨迹 `e_max`/`θ_tip max` 对比图（`C1`）；
-  - ChimeraX 侧边栏插件支持一键分析、5 图层独立勾选（含原丝 PF 标签）与 **轨迹播放实时联动**。
+- **界面损失率（ILR）与 5 张中英文双语科研图 + UCSF ChimeraX 原生插件**：
+  - 基于 Martini 核心 BB+SC（α 1–436、β 1–427）相对首帧/参考态计算界面损失率 `ILR(t) = (1 - T(t)/T(0)) × 100%`（0% 为基准，正值/红 = 接触损失，负值/蓝 = 收紧/增强），已完整接入 ChimeraX 实时分析、双静态对比、侧边栏摘要卡片与 Interfaces 表，并移除面板与日志中的 `RMSD_ref` 展示；
+  - 五图版输出 S1 局部界面损失率与径向倾角、S2 轴向 Q 分布、T1 整管四行原始轨迹（首行整合 ILR 与同步右侧 `T` 双轴，无 RMSD）、T2 逐缝 `RdBu_r` 界面损失率热图（0% 居中，红=损失/蓝=增强）和 T3 正端外翻角与径向位移。详见[界面损失率定义](docs/CONTACT_RETENTION.md)；
+  - ChimeraX 侧边栏插件支持一键分析、5 图层独立勾选（含原丝 PF 标签）、Seam 对齐确定性相机视角与 **轨迹播放实时联动**。
 
 ---
 
 ## 安装指南
 
-### 方式一：UCSF ChimeraX 插件（适合图形化交互与 3D 叠画）
+### UCSF ChimeraX 插件（当前唯一维护与下载入口）
 普通用户**无需安装 Python 或额外依赖**：
-1. 在 [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) 下载单文件安装包 `chimerax_mtgeom-0.6.3-py3-none-any.whl`；
+1. 在 [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) 下载单文件安装包 `chimerax_mtgeom-0.6.4-py3-none-any.whl`；
 2. 打开 UCSF ChimeraX（1.6+ / 1.10），直接将 `.whl` 文件**拖进 ChimeraX 窗口**，或在底部命令行输入：
    ```text
-   toolshed install "你的路径/chimerax_mtgeom-0.6.3-py3-none-any.whl"
+   toolshed install "你的路径/chimerax_mtgeom-0.6.4-py3-none-any.whl" reinstall true
    ```
 3. 重启后点击顶部菜单 **`Tools → Structure Analysis → mtgeom`**，或在命令行输入 `mtgeom analyze #1`。
 
 详细图文教程见 [`docs/CHIMERAX_GUIDE.md`](docs/CHIMERAX_GUIDE.md)。
 
-### 方式二：Python 包与命令行工具（适合批量轨迹分析与论文出图）
-需要 Python `>= 3.10`，仅依赖 `numpy`、`scipy`、`matplotlib`（纯 Python 原生读取 `PDB`/`mmCIF`/`GRO`/`DCD`；如需 `XTC`/`TRR` 可选装 `mdtraj` 或 `MDAnalysis`）：
-
-```bash
-git clone https://github.com/LAOYU-OF/mtgeom.git
-cd mtgeom
-pip install -e .
-```
-
-运行内置完整测试套件（27 项测试，涵盖算法验收、Stage 0/S1 与绘图几何）以确认环境正常：
-```bash
-pytest -v tests
-```
+### 独立 Python 包与命令行工具（暂缓更新 · 下载已暂时关闭）
+当前项目集中精力完善 **UCSF ChimeraX 插件**，独立 Python 包与 CLI 端暂缓维护，GitHub Releases 中的 Python 安装包下载已暂时关闭，后续视计划再行恢复。
 
 ---
 
@@ -104,7 +96,7 @@ mtgeom analyze continuous_view.pdb \
 
 ## 完整文档导航
 
-- [**完整使用教程 (`docs/TUTORIAL.md`)**](docs/TUTORIAL.md)：覆盖 6 大典型场景、全部 CLI 参数、输出文件字段详解、6 张科研图读图指南及常见问题解答。
+- [**完整使用教程 (`docs/TUTORIAL.md`)**](docs/TUTORIAL.md)：覆盖 4 大典型场景、全部 CLI 参数、输出文件字段详解、5 张科研图读图指南及常见问题解答。
 - [**UCSF ChimeraX 插件使用手册 (`docs/CHIMERAX_GUIDE.md`)**](docs/CHIMERAX_GUIDE.md)：插件安装、侧边栏面板逐项说明、轨迹实时联动、命令行参数及开发者打包指南。
 - [**算法数学定义与参数溯源 (`docs/METRICS_AND_THEORY.md`)**](docs/METRICS_AND_THEORY.md)：Stage 0、A–E 指标、PTF 截面、对侧曲率解耦、AA/CG 独立 $Q$、动态连接图、BH-FDR/BY 统计及 T1/T2/T3 参数文献来源。
 

@@ -16,6 +16,8 @@ from .baselines import (
     build_user_reference_baseline,
     default_contact_profile,
 )
+from .retention import Retention
+from .curves import calibrate_lattice_zigzag
 from .events import DetectedEvent, ReferenceWindowDiagnostics, detect_separation_events
 from .geometry import (
     FrameGeometryResult,
@@ -31,7 +33,12 @@ from .io_readers import (
     open_trajectory,
     reference_for_target,
 )
-from .topology import MicrotubuleTopology, analyze_stage0_topology, compute_monomer_centroids
+from .topology import (
+    MicrotubuleTopology,
+    analyze_stage0_topology,
+    compute_monomer_centroids,
+    compute_monomer_polarity_vectors,
+)
 
 
 def _json_clean(obj):
@@ -221,6 +228,7 @@ def write_outputs(
     export_chimerax: bool = False,
     lang: Literal["en", "zh"] = "en",
     vector_fmt: Literal["pdf", "svg"] = "pdf",
+    chimerax_snapshot_coords_nm: Optional[np.ndarray] = None,
 ) -> dict[str, str]:
     """Write Layer 1-3 JSON/CSV outputs, optional 6 plots, and optional ChimeraX 3D layers."""
     out = Path(out_dir)
@@ -275,6 +283,7 @@ def write_outputs(
                     "menger_kappa_mean_nm_inv": pm["menger_kappa_mean_nm_inv"],
                     "radius_mean_nm": pm["radius_mean_nm"],
                     "radius_plus_end_nm": pm["radius_plus_end_nm"],
+                    **{key: pm.get(key) for key in ("theta_tip_tan_deg", "theta_tip_chord_deg", "s_phi_plus_end_nm", "delta_s_phi_plus_nm", "kappa_mean_nm_inv", "kappa_max_nm_inv", "curve_fit_rmse_nm", "curve_edf", "curve_cutoff_nm", "curve_kink_warning")},
                 }
             )
     pf_path = out / "per_pf.csv"
@@ -296,6 +305,9 @@ def write_outputs(
                         "pf_j": im["pf_j"],
                         "kind": im["kind"],
                         "lattice_kind": im["lattice_kind"],
+                        "S_e_nm_inv3": im.get("S_e_nm_inv3"),
+                        "ILR_pct": im.get("ILR_pct"),
+                        "local_ILR_pct": p.get("local_ILR_pct"),
                         "axial_rank": p["axial_rank"],
                         "axial_position_nm": p.get("axial_position_nm"),
                         "monomer_i": p["monomer_i"],
@@ -318,6 +330,8 @@ def write_outputs(
                         "beta_Q": cp.beta_Q,
                         "lambda_Q": cp.lambda_Q,
                         "calibration_profile": cp.calibration_profile,
+                        "alpha_ij_plus_deg": im.get("alpha_ij_plus_deg"),
+                        "alpha_ij_max_deg": im.get("alpha_ij_max_deg"),
                     }
                 )
     ifc_path = out / "per_interface.csv"
@@ -399,6 +413,7 @@ def write_outputs(
             result,
             out / "chimerax",
             frame_position=-1,
+            snapshot_coords_nm=chimerax_snapshot_coords_nm,
         )
         files.update(cx_files)
 
@@ -433,6 +448,7 @@ def analyze_static(
     core_beta_range: tuple[int, int] = (1, 426),
     slice_mode: Literal["local_ptf", "global_z"] = "local_ptf",
     contact_profile: Optional[ContactCalibrationProfile] = None,
+    curve_cutoff_nm: Optional[float] = None,
     baseline_metadata_overrides: Optional[dict] = None,
     out_dir: Optional[str | Path] = None,
     make_plots: bool = False,
@@ -448,8 +464,7 @@ def analyze_static(
         core_alpha_range=core_alpha_range,
         core_beta_range=core_beta_range,
     )
-    prof = contact_profile or default_contact_profile(struct.resolution)
-
+    ref_struct = None
     if ref_path is not None:
         ref_struct = load_structure(
             ref_path,
@@ -458,11 +473,42 @@ def analyze_static(
             core_alpha_range=core_alpha_range,
             core_beta_range=core_beta_range,
         )
+    res = _analyze_static_structure(
+        struct, ref_struct=ref_struct, slice_mode=slice_mode,
+        contact_profile=contact_profile, curve_cutoff_nm=curve_cutoff_nm, baseline_metadata_overrides=baseline_metadata_overrides,
+    )
+    if out_dir is not None:
+        write_outputs(
+            res,
+            out_dir,
+            make_plots=make_plots,
+            export_chimerax=export_chimerax,
+            lang=lang,
+            vector_fmt=vector_fmt,
+        )
+    return res
+
+
+def _analyze_static_structure(
+    struct: StructureTopology,
+    *,
+    ref_struct: Optional[StructureTopology] = None,
+    slice_mode: Literal["local_ptf", "global_z"] = "local_ptf",
+    contact_profile: Optional[ContactCalibrationProfile] = None,
+    curve_cutoff_nm: Optional[float] = None,
+    baseline_metadata_overrides: Optional[dict] = None,
+) -> AnalysisResult:
+    prof = contact_profile or default_contact_profile(struct.resolution)
+    if ref_struct is not None:
+        ref_orig_coords_nm = ref_struct.coords_nm
         ref_struct = reference_for_target(struct, ref_struct)
         ref_centroids = compute_monomer_centroids(ref_struct)
         sub_types = [m.subunit_type for m in ref_struct.monomers]
         mon_labels = [m.segid or m.chain_id or m.label for m in ref_struct.monomers]
-        topo = analyze_stage0_topology(ref_centroids, sub_types, monomer_labels=mon_labels)
+        topo = analyze_stage0_topology(
+            ref_centroids, sub_types, monomer_labels=mon_labels,
+            monomer_polarity_vectors=compute_monomer_polarity_vectors(ref_struct),
+        )
         user_bl = build_user_reference_baseline(
             topo,
             ref_struct,
@@ -472,11 +518,19 @@ def analyze_static(
         contact_bank = build_native_contact_bank(ref_struct, topo, prof)
         target_centroids = compute_monomer_centroids(struct)
         axis_mode: Literal["anchored", "per_frame"] = "per_frame"
+        crr_baseline = (
+            Retention(ref_struct, topo).compute_baseline(topo, ref_orig_coords_nm) or None
+            if struct.resolution == "CG"
+            else None
+        )
     else:
         target_centroids = compute_monomer_centroids(struct)
         sub_types = [m.subunit_type for m in struct.monomers]
         mon_labels = [m.segid or m.chain_id or m.label for m in struct.monomers]
-        topo = analyze_stage0_topology(target_centroids, sub_types, monomer_labels=mon_labels)
+        topo = analyze_stage0_topology(
+            target_centroids, sub_types, monomer_labels=mon_labels,
+            monomer_polarity_vectors=compute_monomer_polarity_vectors(struct),
+        )
         user_bl = build_user_reference_baseline(
             topo,
             struct,
@@ -485,10 +539,38 @@ def analyze_static(
         )
         contact_bank = None
         axis_mode = "anchored"
+        crr_baseline = None
 
+    return _analyze_static_frame(
+        struct, topo, user_bl, prof, contact_bank,
+        target_centroids=target_centroids, core_anchors=core_anchor_from_topology(topo),
+        axis_mode=axis_mode, slice_mode=slice_mode, curve_cutoff_nm=curve_cutoff_nm,
+        crr_baseline=crr_baseline,
+    )
+
+
+def _analyze_static_frame(
+    struct: StructureTopology,
+    topo: MicrotubuleTopology,
+    user_bl: UserReferenceBaseline,
+    prof: ContactCalibrationProfile,
+    contact_bank: Optional[NativeContactBank],
+    *,
+    target_centroids: np.ndarray,
+    core_anchors: set[int],
+    axis_mode: Literal["anchored", "per_frame"],
+    slice_mode: Literal["local_ptf", "global_z"],
+    frame_idx: int = 0,
+    time_ns: float = 0.0,
+    curve_cutoff_nm: Optional[float] = None,
+    zigzag_offset_nm: Optional[np.ndarray] = None,
+    crr_baseline: Optional[dict] = None,
+    crr_groups: Optional[list[np.ndarray]] = None,
+    crr_coords_nm: Optional[np.ndarray] = None,
+) -> AnalysisResult:
     fr = evaluate_frame_geometry(
-        frame_idx=0,
-        time_ns=0.0,
+        frame_idx=frame_idx,
+        time_ns=time_ns,
         centroids_nm=target_centroids,
         full_coords_nm=struct.coords_nm,
         topology=topo,
@@ -498,12 +580,18 @@ def analyze_static(
         monomer_atom_indices=[m.atom_indices for m in struct.monomers],
         axis_mode=axis_mode,
         slice_mode=slice_mode,
+        curve_cutoff_nm=curve_cutoff_nm,
+        zigzag_offset_nm=zigzag_offset_nm,
     )
+    if crr_baseline:
+        Retention(struct, topo, crr_groups, baseline=crr_baseline).add(
+            fr, struct.coords_nm if crr_coords_nm is None else crr_coords_nm
+        )
 
     graph_engine = DynamicConnectivityAnalyzer(
         len(struct.monomers),
-        sub_types,
-        core_anchor_nodes=core_anchor_from_topology(topo),
+        [m.subunit_type for m in struct.monomers],
+        core_anchor_nodes=core_anchors,
         min_persistence_frames=1,
     )
     gr = graph_engine.evaluate_frame(fr, apply_persistence=False)
@@ -516,17 +604,9 @@ def analyze_static(
         contact_profile=prof,
         frame_results=[fr],
         graph_results=[gr],
+        final_coords_nm=struct.coords_nm,
     )
     res.summary_dict = _compose_summary(res)
-    if out_dir is not None:
-        write_outputs(
-            res,
-            out_dir,
-            make_plots=make_plots,
-            export_chimerax=export_chimerax,
-            lang=lang,
-            vector_fmt=vector_fmt,
-        )
     return res
 
 
@@ -552,6 +632,7 @@ def analyze_trajectory(
     axis_mode: Literal["anchored", "per_frame"] = "anchored",
     slice_mode: Literal["local_ptf", "global_z"] = "local_ptf",
     contact_profile: Optional[ContactCalibrationProfile] = None,
+    curve_cutoff_nm: Optional[float] = None,
     baseline_metadata_overrides: Optional[dict] = None,
     min_persistence_ns: float = 1.0,
     fdr_alpha: float = 0.05,
@@ -598,7 +679,8 @@ def analyze_trajectory(
         ref_centroids = compute_monomer_centroids(ref_struct)
         ref_labels = [m.segid or m.chain_id or m.label for m in ref_struct.monomers]
         topo = analyze_stage0_topology(
-            ref_centroids, [m.subunit_type for m in ref_struct.monomers], monomer_labels=ref_labels
+            ref_centroids, [m.subunit_type for m in ref_struct.monomers], monomer_labels=ref_labels,
+            monomer_polarity_vectors=compute_monomer_polarity_vectors(ref_struct),
         )
         user_bl = build_user_reference_baseline(
             topo,
@@ -611,7 +693,10 @@ def analyze_trajectory(
         ref_coords_nm = reader.read_frame_nm(ref_frame)
         ref_centroids = compute_monomer_centroids(struct, coords_nm=ref_coords_nm)
         mon_labels = [m.segid or m.chain_id or m.label for m in struct.monomers]
-        topo = analyze_stage0_topology(ref_centroids, sub_types, monomer_labels=mon_labels)
+        topo = analyze_stage0_topology(
+            ref_centroids, sub_types, monomer_labels=mon_labels,
+            monomer_polarity_vectors=compute_monomer_polarity_vectors(struct, coords_nm=ref_coords_nm),
+        )
         user_bl = build_user_reference_baseline(
             topo,
             struct,
@@ -620,14 +705,16 @@ def analyze_trajectory(
         )
         contact_bank = build_native_contact_bank(struct, topo, prof, ref_coords_nm=ref_coords_nm)
 
+    zigzag_offset_nm = calibrate_lattice_zigzag(topo, ref_centroids)
+
     # Optional external timeline table
     timeline_arr = load_timeline_ns(timeline_path, reader.n_frames) if timeline_path is not None else None
     if timeline_arr is None and (not np.isfinite(dt_ns_fallback) or dt_ns_fallback <= 0):
         raise ValueError("The frame interval must be finite and positive when no timeline is supplied.")
 
     mon_bb_indices = [m.atom_indices for m in struct.monomers]
+    retention = Retention(struct, topo)
     frame_results: list[FrameGeometryResult] = []
-    times_list: list[float] = []
     for fi, coords_nm in reader.iter_frames_nm(
         start=start, stop=stop, stride=stride, frame_indices=frame_indices
     ):
@@ -648,16 +735,50 @@ def analyze_trajectory(
             monomer_atom_indices=mon_bb_indices,
             axis_mode=axis_mode,
             slice_mode=slice_mode,
+            curve_cutoff_nm=curve_cutoff_nm,
+            zigzag_offset_nm=zigzag_offset_nm,
         )
+        retention.add(fr, coords_nm, getattr(reader, "box_nm", None))
         frame_results.append(fr)
-        times_list.append(t_ns)
 
     if not frame_results:
         raise ValueError(
             f"No trajectory frames selected from {reader.n_frames} frames "
             f"(start={start}, stop={stop}, stride={stride})."
         )
-    times_ns = np.asarray(times_list, dtype=np.float64)
+    res = _summarize_trajectory(
+        struct, topo, user_bl, prof, frame_results,
+        final_coords_nm=coords_nm,
+        unit_provenance_traj=reader.unit_provenance.to_dict(),
+        ref_window=ref_window, min_persistence_ns=min_persistence_ns, fdr_alpha=fdr_alpha,
+    )
+    if out_dir is not None:
+        write_outputs(
+            res,
+            out_dir,
+            make_plots=make_plots,
+            export_chimerax=export_chimerax,
+            lang=lang,
+            vector_fmt=vector_fmt,
+        )
+    return res
+
+
+def _summarize_trajectory(
+    struct: StructureTopology,
+    topo: MicrotubuleTopology,
+    user_bl: UserReferenceBaseline,
+    prof: ContactCalibrationProfile,
+    frame_results: list[FrameGeometryResult],
+    *,
+    final_coords_nm: np.ndarray,
+    unit_provenance_traj: dict,
+    ref_window: Optional[tuple[float, float] | str],
+    min_persistence_ns: float,
+    fdr_alpha: float,
+) -> AnalysisResult:
+    """Apply the same calibration, event detection and graph analysis to every trajectory source."""
+    times_ns = np.asarray([fr.time_ns for fr in frame_results], dtype=np.float64)
     ref_s, ref_e, ref_warn = _parse_ref_window(ref_window, times_ns)
 
     # Calibrate reference_Q_mean & reference_Q_std ONLY when an explicit reference window was supplied
@@ -785,17 +906,8 @@ def analyze_trajectory(
         longitudinal_events=long_events,
         ref_window_diagnostics=ref_diag,
         event_provenance={"lateral": lat_prov, "longitudinal": long_prov},
-        unit_provenance_traj=reader.unit_provenance.to_dict(),
-        final_coords_nm=coords_nm,
+        unit_provenance_traj=unit_provenance_traj,
+        final_coords_nm=final_coords_nm,
     )
     res.summary_dict = _compose_summary(res)
-    if out_dir is not None:
-        write_outputs(
-            res,
-            out_dir,
-            make_plots=make_plots,
-            export_chimerax=export_chimerax,
-            lang=lang,
-            vector_fmt=vector_fmt,
-        )
     return res

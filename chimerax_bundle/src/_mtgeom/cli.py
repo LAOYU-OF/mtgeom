@@ -63,6 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="local_ptf",
         help="Cross-section slicing mode (default: local_ptf Parallel Transport Frame).",
     )
+    p_an.add_argument("--curve-cutoff-nm", type=float, default=None, help="Optional protofilament 3D curve smoothing cutoff wavelength in nm; default None = auto 4.5 * L_mon.")
     p_an.add_argument("--ref-frame", type=int, default=0, help="Reference frame index (0-based).")
     p_an.add_argument(
         "--ref-window",
@@ -104,6 +105,7 @@ def _run(args: argparse.Namespace) -> int:
                 core_alpha_range=args.core_alpha,
                 core_beta_range=args.core_beta,
                 slice_mode=args.slice_mode,
+                curve_cutoff_nm=args.curve_cutoff_nm,
                 out_dir=args.out,
                 make_plots=args.plots,
                 export_chimerax=args.chimerax,
@@ -130,6 +132,7 @@ def _run(args: argparse.Namespace) -> int:
                 core_beta_range=args.core_beta,
                 axis_mode=args.axis_mode,
                 slice_mode=args.slice_mode,
+                curve_cutoff_nm=args.curve_cutoff_nm,
                 min_persistence_ns=args.min_persistence_ns,
                 fdr_alpha=args.fdr_alpha,
                 out_dir=args.out,

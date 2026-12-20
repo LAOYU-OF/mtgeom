@@ -1,4 +1,4 @@
-"""Publication-grade plotting module for mtgeom (S1, S2, T1, T2, T3, C1).
+"""Publication-grade plotting module for mtgeom (S1, S2, T1, T2, T3).
 
 Standards:
 - Dual export: 300 DPI PNG + editable vector PDF (or SVG) with TrueType font embedding.
@@ -10,12 +10,15 @@ Standards:
 
 from __future__ import annotations
 
+import functools
 from pathlib import Path
+import sys
 from typing import Literal, Optional, Sequence
 import numpy as np
 
 import matplotlib
-matplotlib.use("Agg")
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection, PatchCollection
 from matplotlib.colors import LinearSegmentedColormap, Normalize, TwoSlopeNorm
@@ -36,29 +39,59 @@ CLOSURE_CMAP = LinearSegmentedColormap.from_list(
 )
 
 
-def _configure_style(lang: Literal["en", "zh"] = "en") -> None:
-    plt.rcParams.update(
-        {
-            "figure.facecolor": "white",
-            "axes.facecolor": "white",
-            "axes.spines.top": False,
-            "axes.spines.right": False,
-            "axes.linewidth": 0.8,
-            "axes.titlesize": 10.0,
-            "axes.labelsize": 9.0,
-            "xtick.labelsize": 8.0,
-            "ytick.labelsize": 8.0,
-            "legend.fontsize": 7.5,
-            "pdf.fonttype": 42,
-            "ps.fonttype": 42,
-            "svg.fonttype": "none",
-        }
-    )
+def _style_rc(lang: Literal["en", "zh"] = "en") -> dict:
+    rc = {
+        "figure.facecolor": "white",
+        "axes.facecolor": "white",
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.linewidth": 0.9,
+        "axes.edgecolor": "#334155",
+        "xtick.color": "#1e293b",
+        "ytick.color": "#1e293b",
+        "axes.titlesize": 12.0,
+        "axes.labelsize": 11.0,
+        "xtick.labelsize": 10.0,
+        "ytick.labelsize": 10.0,
+        "legend.fontsize": 9.5,
+        "pdf.fonttype": 42,
+        "ps.fonttype": 42,
+        "svg.fonttype": "none",
+    }
     if lang == "zh":
-        plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
-        plt.rcParams["axes.unicode_minus"] = False
+        rc["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
+        rc["axes.unicode_minus"] = False
     else:
-        plt.rcParams["font.sans-serif"] = ["DejaVu Sans", "Arial", "Helvetica"]
+        rc["font.sans-serif"] = ["DejaVu Sans", "Arial", "Helvetica"]
+    return rc
+
+
+def _configure_style(lang: Literal["en", "zh"] = "en") -> None:
+    plt.rcParams.update(_style_rc(lang))
+
+
+def _with_plot_style(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        with plt.rc_context(_style_rc(kwargs.get("lang", "en"))):
+            return func(*args, **kwargs)
+    return wrapper
+
+
+def _new_figure(*args, **kwargs) -> Figure:
+    fig = Figure(*args, **kwargs)
+    FigureCanvasAgg(fig)
+    return fig
+
+
+def _new_subplots(nrows: int = 1, ncols: int = 1, **kwargs):
+    fig_kw = {}
+    for key in ("figsize", "dpi", "facecolor", "edgecolor"):
+        if key in kwargs:
+            fig_kw[key] = kwargs.pop(key)
+    fig = _new_figure(**fig_kw)
+    axes = fig.subplots(nrows, ncols, **kwargs)
+    return fig, axes
 
 
 def _save_dual(fig, out_base: Path, vector_fmt: Literal["pdf", "svg"] = "pdf") -> dict[str, str]:
@@ -67,7 +100,7 @@ def _save_dual(fig, out_base: Path, vector_fmt: Literal["pdf", "svg"] = "pdf") -
     vec_path = out_base.with_suffix(f".{vector_fmt}")
     fig.savefig(png_path, dpi=300, bbox_inches="tight")
     fig.savefig(vec_path, bbox_inches="tight")
-    plt.close(fig)
+    fig.clear()
     return {f"{out_base.name}_png": str(png_path), f"{out_base.name}_{vector_fmt}": str(vec_path)}
 
 
@@ -236,6 +269,7 @@ def _select_s1_sections(fr, lang: Literal["en", "zh"]) -> list[tuple[str, Option
     return [(role, pool[0])]
 
 
+@_with_plot_style
 def plot_s1_ring_map(
     result,
     out_base: Path,
@@ -245,9 +279,14 @@ def plot_s1_ring_map(
     vector_fmt: Literal["pdf", "svg"] = "pdf",
 ) -> dict[str, str]:
     """Figure S1: 3-panel (Minus / Mid / Plus) cross-sections with Seam at 12 o'clock,
-    local slice interface states, absent/missing PF placeholders, and parameter key."""
-    _configure_style(lang)
+    local interface loss rate, absent/missing PF placeholders, and parameter key."""
     fr = result.frame_results[frame_position]
+    all_local_ilr = [
+        _get_ilr_pct(p, local=True)
+        for im in fr.interface_metrics for p in im["pairs"]
+    ]
+    cr_map, cr_norm, cr_extend = _s1_ilr_scale(all_local_ilr)
+
     topo = result.topology
     rep = topo.integrity_report
     r0 = float(result.user_baseline.radius_nm)
@@ -285,11 +324,8 @@ def plot_s1_ring_map(
     # Pre-compute rotated coordinates for all panels so axis limits match 1:1 across slices
     panel_data: list[dict] = []
     global_extent = r0
-    any_bend_arrow = False
     any_absent_pf = False
-    bend = fr.curvature_decomposition
-    has_bend = bool(bend.get("available") and np.isfinite(bend.get("kappa_shaft_mag_nm_inv", np.nan))
-                    and bend["kappa_shaft_mag_nm_inv"] >= 0.003)
+    any_na_local = False
 
     for role, section in selected:
         if section is not None:
@@ -365,18 +401,18 @@ def plot_s1_ring_map(
             }
         )
 
-    label_radius = max(1.0, float(global_extent)) * 1.15
-    axis_limit = label_radius * 1.11
+    label_radius = max(1.0, float(global_extent)) * 1.18
+    axis_limit = label_radius * 1.15
 
-    fig_w = max(13.2, 4.55 * n_panels) if n_panels >= 2 else 11.2
-    fig = plt.figure(figsize=(fig_w, 6.2), facecolor="white")
+    fig_w = max(13.8, 4.85 * n_panels) if n_panels >= 2 else 11.4
+    fig = _new_figure(figsize=(fig_w, 6.6), facecolor="white")
     outer = fig.add_gridspec(
         2, 1,
-        height_ratios=[5.65, 0.90],
-        left=0.042, right=0.992, top=0.885, bottom=0.015,
-        hspace=0.14,
+        height_ratios=[5.55, 1.12],
+        left=0.052, right=0.985, top=0.875, bottom=0.025,
+        hspace=0.17,
     )
-    top_gs = outer[0].subgridspec(1, n_panels, wspace=0.09)
+    top_gs = outer[0].subgridspec(1, n_panels, wspace=0.11)
 
     theta_ring = np.linspace(0.0, 2.0 * np.pi, 240)
     used_states: set[str] = set()
@@ -426,18 +462,27 @@ def plot_s1_ring_map(
                     slot_diff = est_n
                 if slot_diff == 1:
                     im = iface_by_pair.get(frozenset((p_id, q_id)))
-                    status = (
-                        _interface_local_display_state(im, z_slice, mon_rise)
-                        if im is not None
-                        else "open"
-                    )
+                    status = "open"
+                    if im and im["kind"] != "open_boundary":
+                        status = "local"
+                        candidates = [p for p in im["pairs"] if p.get("axial_position_nm") is not None]
+                        value = np.nan
+                        if candidates and z_slice is not None:
+                            pair = min(candidates, key=lambda p: abs(p["axial_position_nm"] - z_slice))
+                            if abs(pair["axial_position_nm"] - z_slice) <= 1.5 * mon_rise:
+                                value = _get_ilr_pct(pair, local=True)
+                        if np.isfinite(value):
+                            colors["local"] = cr_map(cr_norm(value))
+                        else:
+                            any_na_local = True
+                            colors["local"] = "#b5bcc5"
                 else:
                     cm = closure_by_pair.get(frozenset((p_id, q_id)))
                     status = "closure" if _is_slice_closed(cm, z_slice, mon_rise) else "open"
                 used_states.add(status)
                 pts_link = np.array([xy[p_id], xy[q_id]])
                 link_ls = ":" if status == "open" else ("-." if status == "closure" else "-")
-                link_lw = 2.45 if status in ("warning", "separated", "closure") else 1.5
+                link_lw = 2.8 if status in ("local", "closure") else 1.5
                 ax.plot(
                     pts_link[:, 0],
                     pts_link[:, 1],
@@ -449,18 +494,18 @@ def plot_s1_ring_map(
 
         # Subtle Seam indicator at 12 o'clock inside the ring
         if ref_seam_az is not None or seam is not None:
-            ax.scatter([0.0], [r0], marker="*", s=60, color="#d49b00", edgecolors="#6e4e00", linewidths=0.45, zorder=6)
+            ax.scatter([0.0], [r0], marker="*", s=84, color="#d49b00", edgecolors="#6e4e00", linewidths=0.5, zorder=6)
             seam_txt = "★ Seam" if lang == "en" else "★ 接缝"
             ax.text(
                 0.0,
-                0.76 * r0,
+                0.73 * r0,
                 seam_txt,
                 ha="center",
                 va="center",
-                fontsize=7.6,
+                fontsize=9.5,
                 fontweight="bold",
-                color="#8a6100",
-                bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.80, "pad": 0.9},
+                color="#8a5a00",
+                bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.85, "pad": 1.0},
                 zorder=6,
             )
 
@@ -488,13 +533,14 @@ def plot_s1_ring_map(
                 ax.annotate("", tip, xytext=point, arrowprops={"arrowstyle": "->", "color": col, "lw": 1.4}, zorder=4)
 
         # Non-overlapping ring labels for ALL slots (present + absent)
+        seam_flanks = {int(seam["pf_i"]), int(seam["pf_j"])} if seam else set()
         all_ring_xy = {**xy, **absent_xy}
         for pf_id, lbl_theta in _ring_label_angles(all_ring_xy):
             direction = np.array([np.cos(lbl_theta), np.sin(lbl_theta)])
             lx, ly = label_radius * direction
             is_abs = pf_id in absent_xy
             start = all_ring_xy[pf_id]
-            end = label_radius * 0.89 * direction
+            end = label_radius * 0.87 * direction
             ax.annotate(
                 "",
                 end,
@@ -503,7 +549,7 @@ def plot_s1_ring_map(
                 arrowprops={
                     "arrowstyle": "-",
                     "color": "#b4bbc2" if is_abs else "#8d9297",
-                    "lw": 0.65,
+                    "lw": 0.75,
                     "ls": "--" if is_abs else "-",
                     "shrinkA": 2,
                     "shrinkB": 3,
@@ -513,156 +559,147 @@ def plot_s1_ring_map(
                 tag = "×" if pf_id in missing_whole else "*"
                 ax.text(
                     lx, ly, f"PF{pf_id:02d}{tag}",
-                    fontsize=7.6, style="italic", color="#6e7681",
+                    fontsize=9.2, style="italic", color="#64748b",
                     ha="center", va="center", zorder=6,
                 )
             else:
+                is_sf = pf_id in seam_flanks
                 ax.text(
                     lx, ly, f"PF{pf_id:02d}",
-                    fontsize=7.8, color="#1f2328",
+                    fontsize=9.6,
+                    fontweight="bold" if is_sf else "normal",
+                    color="#8a5a00" if is_sf else "#1e293b",
                     ha="center", va="center", zorder=6,
                 )
 
-        # Optional shaft bend arrow (scaled for crisp visibility when kappa_shaft >= 0.003 nm^-1)
-        if has_bend:
-            vec = rotate @ pdata["view_basis"] @ frame_basis.T @ np.asarray(bend["kappa_shaft_vec_nm_inv"], dtype=np.float64)
-            vnorm = float(np.linalg.norm(vec))
-            if vnorm > 1e-9:
-                any_bend_arrow = True
-                arrow_len = float(np.clip(vnorm * 350.0, 2.6, 5.5))
-                tip = (vec / vnorm) * arrow_len
-                ax.annotate("", tip, xytext=(0.0, 0.0), arrowprops={"arrowstyle": "-|>", "color": "#9a6500", "lw": 1.6}, zorder=5)
-
         ax.set(xlim=(-axis_limit, axis_limit), ylim=(-axis_limit, axis_limit), xlabel="x (nm)")
-        ax.tick_params(labelsize=8.2)
+        ax.xaxis.label.set_fontsize(11.0)
+        ax.tick_params(labelsize=9.8)
         if p_idx == 0:
-            ax.set_ylabel("y (nm)", fontsize=9.0)
+            ax.set_ylabel("y (nm)", fontsize=11.0)
         else:
             ax.tick_params(labelleft=False)
 
-        # 2-line per-panel header: slice location + local metrics
+        # Clean 2-line per-panel header: slice location + flattening metrics
         if z_slice is not None:
-            head_l1 = f"{pdata['role']}   (z = {z_slice:+.1f} nm)"
+            role_short = pdata["role"].replace(" (− end)", "").replace(" (+ end)", "").replace(" (Mid)", "")
+            head_l1 = f"{role_short}  (z = {z_slice:+.1f} nm)"
         else:
             head_l1 = pdata["role"]
 
-        r_slice = float(section.get("r_mean_nm", np.nan)) if section else float(fr.summary_card["radius_mean_nm"])
-        r_str = f"{r_slice:.2f}" if np.isfinite(r_slice) else "N/A"
         if section and section["valid_ellipse"] and np.isfinite(section["e_memet"]) and np.isfinite(section["eta"]):
-            e_str = f"{section['e_memet']:.3f}"
-            eta_str = f"{section['eta']:.2f}"
+            head_l2 = f"$e$ = {section['e_memet']:.3f},  $\\eta$ = {section['eta']:.2f}"
+        elif section and not section["valid_ellipse"]:
+            head_l2 = "Partial arc" if lang == "en" else "部分圆弧"
         else:
-            e_str = "N/A"
-            eta_str = "N/A"
-        head_l2 = f"R = {r_str} nm  |  e_Memet = {e_str}  |  η = {eta_str}  |  {len(xy)}/{est_n} PFs"
-        ax.set_title(f"{head_l1}\n{head_l2}", fontsize=8.8, pad=5.0, linespacing=1.28)
+            head_l2 = ""
+        ax.set_title(
+            f"{head_l1}\n{head_l2}" if head_l2 else head_l1,
+            fontsize=10.8, fontweight="bold", pad=6.0, linespacing=1.28, color="#0f172a",
+        )
 
-    # --- Single slim compact footer bar (Summary + Inline Legend | Compact Horizontal Colorbar) ---
+    # --- Compact Footer Bar (Key summary + dynamic legend | Local ILR colorbar | Radial tilt colorbar) ---
     ax_foot = fig.add_subplot(outer[1, 0])
     ax_foot.set_xlim(0.0, 1.0)
     ax_foot.set_ylim(0.0, 1.0)
     ax_foot.set_axis_off()
     ax_foot.add_patch(
         FancyBboxPatch(
-            (0.002, 0.02), 0.996, 0.96,
+            (0.002, 0.03), 0.996, 0.94,
             boxstyle="round,pad=0.006,rounding_size=0.025",
-            facecolor="#f8f9fb", edgecolor="#d6dce2", linewidth=0.75,
+            facecolor="#f8fafc", edgecolor="#cbd5e1", linewidth=0.8,
             transform=ax_foot.transAxes, zorder=0,
         )
     )
-    ax_foot.plot([0.752, 0.752], [0.12, 0.88], color="#d6dce2", lw=0.8, transform=ax_foot.transAxes, zorder=1)
+    ax_foot.plot([0.525, 0.525], [0.14, 0.86], color="#cbd5e1", lw=0.8, transform=ax_foot.transAxes, zorder=1)
+    ax_foot.plot([0.752, 0.752], [0.14, 0.86], color="#cbd5e1", lw=0.8, transform=ax_foot.transAxes, zorder=1)
 
     summary = fr.summary_card
-    gr = result.graph_results[frame_position]
-    q_val = summary["Q_lat_mean"]
-    q_str = f"{q_val:.3f}" if (q_val is not None and np.isfinite(q_val)) else "N/A"
+    ilr = _get_ilr_pct(summary)
+    ilr_text = _fmt_signed_pct(ilr)
     emax_v = summary.get("e_memet_max", np.nan)
     emax_str = f"{emax_v:.3f}" if (emax_v is not None and np.isfinite(emax_v)) else "N/A"
     etamax_v = summary.get("eta_max", np.nan)
     etamax_str = f"{etamax_v:.2f}" if (etamax_v is not None and np.isfinite(etamax_v)) else "N/A"
-    seam_label = rep.seam_interface_id or (seam["interface_id"] if seam else "N/A")
 
-    miss_str = ", ".join(f"PF{pid:02d}" for pid in sorted(missing_whole)) if missing_whole else ("None" if lang == "en" else "无")
+    sum_parts = [f"ILR = {ilr_text}", f"$e_{{\\max}}$ = {emax_str}", f"$\\eta_{{\\max}}$ = {etamax_str}"]
+    if missing_whole:
+        miss_str = ", ".join(f"PF{pid:02d}" for pid in sorted(missing_whole))
+        sum_parts.append((f"Missing: {miss_str}" if lang == "en" else f"缺失: {miss_str}"))
     if truncated_list:
-        trunc_parts = [
-            f"PF{t['pf_id']:02d} ({t['n_monomers']}/{t['expected_monomers']}, "
-            f"{'+' if t['missing_end'] == 'plus' else ('−' if t['missing_end'] == 'minus' else '±')}end)"
-            for t in truncated_list
-        ]
-        trunc_str = "; ".join(trunc_parts)
-    else:
-        trunc_str = "None" if lang == "en" else "无"
-
-    if lang == "en":
-        foot_l1 = (
-            f"Topology: {rep.topology_class}   |   Seam: {seam_label}   |   "
-            f"Mean R: {summary['radius_mean_nm']:.2f} nm (R₀ = {r0:.2f})   |   "
-            f"e_max: {emax_str}   |   η_max: {etamax_str}   |   Q_lat: {q_str}   |   N_det: {gr.N_detached}"
-        )
-        foot_l2 = f"Missing PFs (×): {miss_str}     |     Truncated PFs (*): {trunc_str}"
-    else:
-        foot_l1 = (
-            f"拓扑: {rep.topology_class}   |   接缝: {seam_label}   |   "
-            f"平均 R: {summary['radius_mean_nm']:.2f} nm ($R_0$ = {r0:.2f})   |   "
-            f"e_max: {emax_str}   |   η_max: {etamax_str}   |   Q_lat: {q_str}   |   N_det: {gr.N_detached}"
-        )
-        foot_l2 = f"整丝缺失 (×): {miss_str}     |     截断原丝 (*): {trunc_str}"
+        trunc_str = ", ".join(f"PF{t['pf_id']:02d}" for t in truncated_list)
+        sum_parts.append((f"Truncated: {trunc_str}" if lang == "en" else f"截断: {trunc_str}"))
 
     ax_foot.text(
-        0.012, 0.87, f"{foot_l1}\n{foot_l2}",
-        fontsize=7.35, color="#1f2328", va="top", ha="left", linespacing=1.35,
+        0.016, 0.79, "   ·   ".join(sum_parts),
+        fontsize=9.8, fontweight="bold", color="#0f172a", va="top", ha="left",
         transform=ax_foot.transAxes,
     )
 
     has_s1_closure = "closure" in used_states
-    absent_lbl = (
-        ("* absent / × deleted" if has_s1_closure else "* absent PF (t=0 slot) / × deleted")
-        if lang == "en"
-        else ("* 截面缺失 / × 整丝删除" if has_s1_closure else "* 截面缺失 (t=0 槽位) / × 整丝删除")
-    )
     handles = [
-        Line2D([0], [0], color="#9aa0a6", ls="--", lw=1.0, label="Ref. R₀" if lang == "en" else "参考 $R_0$"),
-        Line2D([0], [0], color="#202020", ls="-", lw=1.35, label="Ellipse" if lang == "en" else "拟合椭圆"),
-        Line2D([0], [0], color=colors["intact"], ls="-", lw=1.6, label="Intact" if lang == "en" else "完整"),
-        Line2D([0], [0], color=colors["warning"], ls="-", lw=1.9, label="Warning" if lang == "en" else "预警"),
-        Line2D([0], [0], color=colors["separated"], ls="-", lw=1.9, label="Separated" if lang == "en" else "分离"),
-        Line2D([0], [0], color=colors["open"], ls=":", lw=1.5, label="Open" if lang == "en" else "开放"),
+        Line2D([0], [0], color="#9aa0a6", ls="--", lw=1.2, label="Ref. $R_0$" if lang == "en" else "参考 $R_0$"),
     ]
+    if any_ellipse:
+        handles.append(
+            Line2D([0], [0], color="#202020", ls="-", lw=1.6, label="Ellipse" if lang == "en" else "拟合椭圆")
+        )
+    if any_na_local:
+        handles.append(Line2D([0], [0], color="#b5bcc5", lw=2.8, label="N/A"))
+    if "open" in used_states:
+        handles.append(
+            Line2D([0], [0], color=colors["open"], ls=":", lw=1.8, label="Open" if lang == "en" else "开放")
+        )
     if has_s1_closure:
         handles.append(
-            Line2D([0], [0], color=colors["closure"], ls="-.", lw=2.0,
-                   label="Closure (de novo)" if lang == "en" else "新建闭合")
+            Line2D([0], [0], color=colors["closure"], ls="-.", lw=2.2,
+                   label="Closure" if lang == "en" else "新建闭合")
         )
-    handles.append(
-        Line2D(
-            [0], [0], marker="o", color="none", markerfacecolor="#f4f6f8",
-            markeredgecolor="#7c858e", markeredgewidth=1.1, markersize=5.2,
-            label=absent_lbl,
-        )
-    )
-    if any_bend_arrow:
+    if any_absent_pf:
+        absent_lbl = "* / × absent" if lang == "en" else "* / × 缺失"
         handles.append(
-            Line2D([0], [0], color="#9a6500", lw=1.5, label="Shaft κ" if lang == "en" else "管身弯曲 κ")
+            Line2D(
+                [0], [0], marker="o", color="none", markerfacecolor="#f4f6f8",
+                markeredgecolor="#7c858e", markeredgewidth=1.2, markersize=6.0,
+                label=absent_lbl,
+            )
         )
     ax_foot.legend(
         handles=handles,
         loc="lower left",
-        bbox_to_anchor=(0.008, 0.04),
+        bbox_to_anchor=(0.012, 0.08),
         ncol=len(handles),
         frameon=False,
-        fontsize=6.75 if has_s1_closure else 6.9,
-        handlelength=1.20 if has_s1_closure else 1.25,
-        columnspacing=0.65 if has_s1_closure else 0.80,
-        handletextpad=0.32,
+        fontsize=9.2,
+        handlelength=1.4,
+        columnspacing=1.0,
+        handletextpad=0.4,
     )
 
+    cr_ticks = [int(round(cr_norm.vmin)), 0, 50, 100]
     ax_foot.text(
-        0.875, 0.87,
-        "PF radial tilt θ_rad (°)  [− inward / + outward]" if lang == "en" else "原丝径向倾角 θ_rad (°)  [− 向内 / + 向外]",
-        fontsize=7.1, fontweight="bold", color="#2c333a", ha="center", va="top",
+        0.638, 0.85,
+        "Local ILR (%)" if lang == "en" else "局部界面损失率 (%)",
+        fontsize=9.8, fontweight="bold", color="#1e293b", ha="center", va="top",
         transform=ax_foot.transAxes,
     )
-    cax_cb = ax_foot.inset_axes([0.770, 0.36, 0.210, 0.23])
+    cax_cr = ax_foot.inset_axes([0.545, 0.27, 0.186, 0.25])
+    cr_cb = fig.colorbar(
+        plt.cm.ScalarMappable(norm=cr_norm, cmap=cr_map),
+        cax=cax_cr,
+        orientation="horizontal",
+        ticks=cr_ticks,
+        extend=cr_extend,
+    )
+    cr_cb.ax.tick_params(labelsize=9.2, length=3.0, pad=2.0)
+
+    ax_foot.text(
+        0.876, 0.85,
+        "Radial tilt $\\theta_{\\mathrm{rad}}$ (°)" if lang == "en" else "径向倾角 $\\theta_{\\mathrm{rad}}$ (°)",
+        fontsize=9.8, fontweight="bold", color="#1e293b", ha="center", va="top",
+        transform=ax_foot.transAxes,
+    )
+    cax_cb = ax_foot.inset_axes([0.775, 0.27, 0.200, 0.25])
     cb = fig.colorbar(
         plt.cm.ScalarMappable(norm=norm, cmap=cmap),
         cax=cax_cb,
@@ -670,19 +707,19 @@ def plot_s1_ring_map(
         ticks=[-20, -10, 0, 10, 20],
         extend="both",
     )
-    cb.ax.tick_params(labelsize=6.8, length=2.5, pad=1.5)
+    cb.ax.tick_params(labelsize=9.2, length=3.0, pad=2.0)
 
     # Main figure title
     title = (
-        "S1  Cross-sections (− end / Mid / + end) and PF radial tilt"
+        "S1  Cross-sections & local interface loss rate"
         if lang == "en"
-        else "S1  微管截面形态（负端 / 中段 / 正端）与原丝径向倾角"
+        else "S1  微管截面形态与局部界面损失率"
     )
-    slice_mode_str = fr.summary_card.get("slice_coordinate_mode", "local_ptf")
     fig.suptitle(
-        f"{title}   ·   t = {fr.time_ns:.3g} ns   ·   {slice_mode_str}",
-        fontsize=11.0,
+        f"{title}   ·   t = {fr.time_ns:g} ns",
+        fontsize=13.2,
         fontweight="bold",
+        color="#0f172a",
         y=0.968,
     )
     return _save_dual(fig, out_base, vector_fmt=vector_fmt)
@@ -843,7 +880,7 @@ def _draw_depth_aware_pf_spine(
             while pos < total_len - 0.15:
                 end_pos = min(pos + dash_on_nm, total_len)
                 if end_pos - pos >= 0.30:
-                    s_sub = np.linspace(pos, end_pos, 5)
+                    s_sub = np.concatenate(([pos], s_arc[(s_arc > pos) & (s_arc < end_pos)], [end_pos]))
                     dx = np.interp(s_sub, s_arc, rx)
                     dz = np.interp(s_sub, s_arc, rz)
                     ddr = np.interp(s_sub, s_arc, rdr)
@@ -944,8 +981,7 @@ def _render_continuous_axial_ribbons(
     Returns (drawn_meshes, representative_sigma_z_nm).
     Genuine missing/truncated axial spans (internal vacancies, truncated PF ends, or open
     boundaries) are marked with faint hatched outlines while natural helical stagger outside
-    intact interfaces remains pure white. Separated spans receive high-contrast double-stroke
-    cyan-on-dark borders.
+    intact interfaces remains pure white. 
     """
     ax.set_facecolor("#ffffff")
     meshes = []
@@ -1086,58 +1122,13 @@ def _render_continuous_axial_ribbons(
                 )
             )
 
-        # High-contrast double-stroke highlight around separated axial spans
-        sep_zs = sorted(
-            float(p["axial_position_nm"])
-            for p in (im.get("pairs") or [])
-            if p.get("state") == "separated" and np.isfinite(p.get("axial_position_nm", np.nan))
-        )
-        if sep_zs:
-            sep_spans: list[list[float]] = [[sep_zs[0] - 0.48 * rise, sep_zs[0] + 0.48 * rise]]
-            for zp in sep_zs[1:]:
-                lo_p, hi_p = zp - 0.48 * rise, zp + 0.48 * rise
-                if lo_p <= sep_spans[-1][1] + 0.25 * rise:
-                    sep_spans[-1][1] = max(sep_spans[-1][1], hi_p)
-                else:
-                    sep_spans.append([lo_p, hi_p])
-            for s_lo, s_hi in sep_spans:
-                # Clamp neatly to the containing contiguous ribbon if possible
-                for c_lo, c_hi in covered:
-                    if s_lo < c_hi and s_hi > c_lo:
-                        s_lo = max(s_lo, c_lo)
-                        s_hi = min(s_hi, c_hi)
-                        break
-                if s_hi <= s_lo:
-                    continue
-                ax.add_patch(
-                    Rectangle(
-                        (s_lo, row_idx - row_half_h),
-                        s_hi - s_lo,
-                        2.0 * row_half_h,
-                        facecolor="none",
-                        edgecolor="#111111",
-                        linewidth=2.15,
-                        zorder=4,
-                    )
-                )
-                ax.add_patch(
-                    Rectangle(
-                        (s_lo, row_idx - row_half_h),
-                        s_hi - s_lo,
-                        2.0 * row_half_h,
-                        facecolor="none",
-                        edgecolor="#00e5ff",
-                        linewidth=1.15,
-                        zorder=5,
-                    )
-                )
-
     ax.set_ylim(max(len(interfaces), 1) - 0.5, -0.5)
     ax.xaxis.set_major_locator(MaxNLocator(6))
     rep_sigma = float(np.median(sigmas)) if sigmas else round(0.45 * rise, 2)
     return meshes, rep_sigma
 
 
+@_with_plot_style
 def plot_s2_axial_dual_heatmap(
     result,
     out_base: Path,
@@ -1148,7 +1139,6 @@ def plot_s2_axial_dual_heatmap(
 ) -> dict[str, str]:
     """Figure S2: Simplified 3D Dual Orthogonal MT Side Views (0 deg front facing Seam & 90 deg side)
     paired with seamless continuous bead-level Q_lat(z) (or d_perp(z) in static self-only mode)."""
-    _configure_style(lang)
     fr = result.frame_results[frame_position]
     topo = result.topology
     rep = topo.integrity_report
@@ -1319,13 +1309,13 @@ def plot_s2_axial_dual_heatmap(
                 )
 
     # Build figure layout: Left (~50%): 0° & 90° dual side views | Right (~50%): Continuous Q_lat(z)
-    fig = plt.figure(figsize=(13.4, 6.35), facecolor="white")
+    fig = _new_figure(figsize=(13.8, 6.6), facecolor="white")
     outer = fig.add_gridspec(
         2, 2,
-        height_ratios=[5.25, 0.85],
+        height_ratios=[5.35, 0.95],
         width_ratios=[1.02, 1.04],
-        left=0.052, right=0.935, top=0.855, bottom=0.025,
-        wspace=0.22, hspace=0.16,
+        left=0.060, right=0.922, top=0.865, bottom=0.025,
+        wspace=0.26, hspace=0.19,
     )
     left_gs = outer[0, 0].subgridspec(1, 2, wspace=0.07)
     ax_v0 = fig.add_subplot(left_gs[0, 0])
@@ -1337,15 +1327,15 @@ def plot_s2_axial_dual_heatmap(
     mon_radius_nm = min(1.85, 0.44 * rise)
     x_lim = max(15.5, float(max(all_x_extents)) + 1.4)
     z_pad_bot = 3.2
-    z_pad_top = 6.2
+    z_pad_top = 7.2
 
     views = [
         (
             ax_v0,
             u_right,
             u_front,
-            "0° Front (facing ★ Seam)" if lang == "en" else "0° 正视（面向 ★ 接缝）",
-            "x_0° (nm)",
+            "0° Front (★ Seam)" if lang == "en" else "0° 正视（★ 接缝）",
+            "x (nm)",
             True,
         ),
         (
@@ -1353,7 +1343,7 @@ def plot_s2_axial_dual_heatmap(
             u_front,
             -u_right,
             "90° Side (★ Seam right)" if lang == "en" else "90° 侧视（★ 接缝在右）",
-            "x_90° (nm)",
+            "x (nm)",
             False,
         ),
     ]
@@ -1466,7 +1456,7 @@ def plot_s2_axial_dual_heatmap(
                     )
 
                 # 2. Smooth fitted centerline curve: bold solid front vs crisp dashed back
-                if len(xs) >= 2:
+                if pf_metrics_map.get(item["pf_id"], {}).get("curve_segments_nm") is None and len(xs) >= 2:
                     sx, sz, sdr, sdepth = _smooth_pf_curve_2d(xs, zs, drs, depth_pts=ds_mon, n_sub=10)
                     _draw_depth_aware_pf_spine(
                         ax_v, sx, sz, sdr, sdepth,
@@ -1505,6 +1495,22 @@ def plot_s2_axial_dual_heatmap(
                 if float(zs[-1]) > top_anchor_z:
                     top_anchor_z = float(zs[-1])
                     top_anchor_x = float(xs[-1])
+
+            for curve_points in (pf_metrics_map.get(item["pf_id"], {}).get("curve_segments_nm") or []):
+                curve_rel = np.asarray(curve_points, dtype=np.float64) - origin
+                if len(curve_rel) < 2:
+                    continue
+                sx = curve_rel @ x_vec
+                sz = curve_rel @ a_hat
+                sdepth = curve_rel @ d_vec
+                sdr = np.linalg.norm(curve_rel - np.outer(sz, a_hat), axis=1) - r0
+                _draw_depth_aware_pf_spine(
+                    ax_v, sx, sz, sdr, sdepth,
+                    cmap=cmap_dr, norm=dr_norm,
+                    front_lw=front_lw, front_alpha=front_alpha,
+                    back_lw=back_lw, back_alpha=back_alpha,
+                    zorder_base=zo,
+                )
 
             # Decide whether to label this PF at top (keep clean & uncluttered: frontmost / Seam / edge PFs)
             is_seam_pf = seam is not None and item["pf_id"] in (seam["pf_i"], seam["pf_j"])
@@ -1573,36 +1579,37 @@ def plot_s2_axial_dual_heatmap(
 
         # Non-overlapping PF labels at the plus end
         if top_labels:
-            # Cap at 6 cleanest labels (keep Seam + missing/truncated + spread across x)
-            if len(top_labels) > 6:
+            # Cap at 5 cleanest labels (keep missing/truncated + Seam + spread across x)
+            if len(top_labels) > 5:
                 top_labels.sort(key=lambda t: (0 if ("*" in t[0] or "×" in t[0]) else 1, abs(t[1])))
-                top_labels = top_labels[:6]
-            lbl_z = z_mon_hi + 3.8
+                top_labels = top_labels[:5]
+            lbl_z = z_mon_hi + 4.1
             spread_xs = _spread_1d_positions(
                 [t[1] for t in top_labels],
-                min_gap=4.9,
-                lo=-x_lim + 2.4,
-                hi=x_lim - 2.4,
+                min_gap=6.2,
+                lo=-x_lim + 3.0,
+                hi=x_lim - 3.0,
             )
             for (txt, x_anc, z_anc, col, st), x_lbl_pos in zip(top_labels, spread_xs):
                 ax_v.plot(
                     [x_anc, x_lbl_pos],
                     [min(z_anc + 0.9, lbl_z - 1.1), lbl_z - 1.0],
                     color="#94a3b8",
-                    lw=0.6,
+                    lw=0.7,
                     ls="--" if st == "italic" else "-",
                     zorder=20,
                 )
+                is_sf = bool(seam and txt in (f"PF{seam['pf_i']:02d}", f"PF{seam['pf_j']:02d}"))
                 ax_v.text(
                     x_lbl_pos,
                     lbl_z,
                     txt,
                     ha="center",
                     va="bottom",
-                    fontsize=7.0,
+                    fontsize=8.6,
                     style=st,
-                    fontweight="bold" if (seam and txt in (f"PF{seam['pf_i']:02d}", f"PF{seam['pf_j']:02d}")) else "normal",
-                    color=col,
+                    fontweight="bold" if is_sf else "normal",
+                    color="#8a5a00" if is_sf else col,
                     zorder=21,
                 )
 
@@ -1611,17 +1618,17 @@ def plot_s2_axial_dual_heatmap(
             seam_x = 0.0 if is_front_view else r0
             ax_v.scatter(
                 [seam_x], [z_mon_lo - 1.9],
-                marker="*", s=54, color="#d49b00", edgecolors="#6e4e00", linewidths=0.45, zorder=22,
+                marker="*", s=68, color="#d49b00", edgecolors="#6e4e00", linewidths=0.5, zorder=22,
             )
 
         ax_v.set_xlim(-x_lim, x_lim)
         ax_v.set_ylim(z_mon_lo - z_pad_bot, z_mon_hi + z_pad_top)
-        ax_v.set_xlabel(x_lbl, fontsize=8.4)
-        ax_v.set_title(v_title, fontsize=9.0, fontweight="bold", pad=6.0)
-        ax_v.tick_params(labelsize=8.0)
-        ax_v.xaxis.set_major_locator(MaxNLocator(5))
+        ax_v.set_xlabel(x_lbl, fontsize=10.8)
+        ax_v.set_title(v_title, fontsize=11.2, fontweight="bold", pad=8.0, color="#0f172a")
+        ax_v.tick_params(labelsize=9.6)
+        ax_v.xaxis.set_major_locator(MaxNLocator(4))
         if is_front_view:
-            ax_v.set_ylabel("Axial position z (nm)  (− → +)" if lang == "en" else "轴向位置 z (nm)  (− → +)", fontsize=8.8)
+            ax_v.set_ylabel("Axial z (nm)  (− → +)" if lang == "en" else "轴向位置 z (nm)  (− → +)", fontsize=10.8)
         else:
             ax_v.tick_params(labelleft=False)
 
@@ -1736,12 +1743,12 @@ def plot_s2_axial_dual_heatmap(
         y_labels.append(f"{cm['interface_id']} [Closure]" if lang == "en" else f"{cm['interface_id']} [闭合]")
 
     ax_q.set_yticks(range(total_rows))
-    ax_q.set_yticklabels(y_labels, fontsize=7.8 if extra_closure_rows else 8.0)
+    ax_q.set_yticklabels(y_labels, fontsize=9.4 if extra_closure_rows else 9.8)
     for r_idx, tick_lbl in enumerate(ax_q.get_yticklabels()):
         if r_idx < len(interfaces):
             if interfaces[r_idx]["lattice_kind"] == "Seam":
                 tick_lbl.set_fontweight("bold")
-                tick_lbl.set_color("#8a6100")
+                tick_lbl.set_color("#8a5a00")
             elif r_idx in closed_open_rows:
                 tick_lbl.set_fontweight("bold")
                 tick_lbl.set_color("#047857")
@@ -1749,168 +1756,179 @@ def plot_s2_axial_dual_heatmap(
             tick_lbl.set_fontweight("bold")
             tick_lbl.set_color("#047857")
 
-    ax_q.set_xlabel("Axial position z (nm)  (− → +)" if lang == "en" else "轴向位置 z (nm)  (− → +)", fontsize=8.8)
+    ax_q.tick_params(axis="x", labelsize=9.8)
+    ax_q.set_xlabel("Axial z (nm)  (− → +)" if lang == "en" else "轴向位置 z (nm)  (− → +)", fontsize=10.8)
     if use_q:
         q_title = (
-            f"Continuous lateral contact retention Q_lat(z)\nBead-level Gaussian kernel (σ_z = {rep_sigma:.2f} nm)"
+            "Lateral contact fraction $Q_{\\mathrm{lat}}(z)$"
             if lang == "en"
-            else f"连续横向接触保留率 Q_lat(z)\n珠粒级高斯核平滑 (σ_z = {rep_sigma:.2f} nm)"
+            else "横向接触保留率 $Q_{\\mathrm{lat}}(z)$"
         )
     else:
         q_title = (
-            "Continuous lateral spacing d_perp(z)\nContiguous-run smooth profile (no external ref)"
+            "Lateral spacing $d_{\\perp}(z)$"
             if lang == "en"
-            else "连续横向间距 d_perp(z)\n连续段平滑剖面（无外部参考）"
+            else "横向间距 $d_{\\perp}(z)$"
         )
-    ax_q.set_title(q_title, fontsize=9.0, fontweight="bold", pad=6.0, linespacing=1.25)
+    ax_q.set_title(q_title, fontsize=11.6, fontweight="bold", pad=8.0, color="#0f172a")
 
     # Vertical colorbar cleanly docked to the right of ax_q
-    cax_q = fig.add_axes([0.946, 0.205, 0.013, 0.635])
+    cax_q = fig.add_axes([0.935, 0.215, 0.015, 0.635])
     cb_q = fig.colorbar(
         plt.cm.ScalarMappable(norm=norm_q, cmap=cmap_q),
         cax=cax_q,
         orientation="vertical",
         extend="neither" if use_q else "both",
     )
-    cb_q.ax.tick_params(labelsize=8.0)
-    cb_q.set_label("Q_lat(z)" if use_q else "d_perp(z) (nm)", fontsize=8.6, labelpad=4.0)
+    cb_q.ax.tick_params(labelsize=9.6)
+    cb_q.set_label("$Q_{\\mathrm{lat}}(z)$" if use_q else "$d_{\\perp}(z)$ (nm)", fontsize=10.8, labelpad=6.0)
 
-    # --- Compact Bottom Footer Strip: Left (3D view colorbar & legend) | Right (Q_lat + C_new legend) ---
-    ax_fl = fig.add_subplot(outer[1, 0])
+    # --- Compact Bottom Footer Strip (omit empty right box when no defects/closure exist) ---
+    show_right_footer = bool(any_closure_ribbon or missing_whole or truncated_list)
+    if show_right_footer:
+        ax_fl = fig.add_subplot(outer[1, 0])
+    else:
+        ax_fl = fig.add_subplot(outer[1, :])
     ax_fl.set_xlim(0.0, 1.0)
     ax_fl.set_ylim(0.0, 1.0)
     ax_fl.set_axis_off()
     ax_fl.add_patch(
         FancyBboxPatch(
-            (0.0, 0.04), 1.0, 0.92,
+            (0.0, 0.05), 1.0, 0.90,
             boxstyle="round,pad=0.008,rounding_size=0.03",
-            facecolor="#f8f9fb", edgecolor="#d6dce2", linewidth=0.75,
+            facecolor="#f8fafc", edgecolor="#cbd5e1", linewidth=0.8,
             transform=ax_fl.transAxes, zorder=0,
         )
     )
+    cb_cx = 0.20 if show_right_footer else 0.145
+    cb_w = 0.34 if show_right_footer else 0.23
+    cb_x0 = cb_cx - 0.5 * cb_w
     ax_fl.text(
-        0.19, 0.88,
-        "ΔR = R − R₀ (nm)  [− in / + out]" if lang == "en" else "径向偏移 ΔR = R − $R_0$ (nm)  [− 内 / + 外]",
-        fontsize=6.9, fontweight="bold", color="#2c333a", ha="center", va="top",
+        cb_cx, 0.85,
+        "$\\Delta R = R - R_0$ (nm)  [− in / + out]" if lang == "en" else "$\\Delta R = R - R_0$ (nm)  [− 内 / + 外]",
+        fontsize=9.2, fontweight="bold", color="#1e293b", ha="center", va="top",
         transform=ax_fl.transAxes,
     )
-    cax_dr = ax_fl.inset_axes([0.03, 0.36, 0.32, 0.24])
+    cax_dr = ax_fl.inset_axes([cb_x0, 0.26, cb_w, 0.26])
     cb_dr = fig.colorbar(
         plt.cm.ScalarMappable(norm=dr_norm, cmap=cmap_dr),
         cax=cax_dr,
         orientation="horizontal",
-        ticks=[-3, -1.5, 0, 1.5, 3],
+        ticks=[-3, 0, 3],
         extend="both",
     )
-    cb_dr.ax.tick_params(labelsize=6.5, length=2.2, pad=1.2)
+    cb_dr.ax.tick_params(labelsize=8.8, length=2.8, pad=1.8)
 
     handles_l = [
-        Line2D([0], [0], color="#334155", ls="-", lw=2.0,
-               label="Front PF (visible)" if lang == "en" else "前侧可见原丝"),
-        Line2D([0], [0], color="#334155", ls="--", lw=1.5, alpha=0.65,
-               label="Back PF (occluded)" if lang == "en" else "背面遮挡原丝"),
-        Line2D([0], [0], color="#64748b", ls=":", lw=1.8,
-               label="Missing/trunc. (* / ×)" if lang == "en" else "缺失/截断 (* / ×)"),
+        Line2D([0], [0], color="#334155", ls="-", lw=2.2,
+               label="Front PF" if lang == "en" else "前侧原丝"),
+        Line2D([0], [0], color="#334155", ls="--", lw=1.6, alpha=0.65,
+               label="Back PF" if lang == "en" else "背面原丝"),
         Line2D([0], [0], marker="o", color="none", markerfacecolor="#cbd5e1", markeredgecolor="#475569",
-               markersize=6.6, label="Monomer (r≈1.9 nm)" if lang == "en" else "单体范围"),
-        Line2D([0], [0], color="#e11d48", ls="-", lw=1.8,
-               label="Crack (— / --)" if (lang == "en" and closure_connectors_3d) else ("Crack (— front / -- back)" if lang == "en" else "分离裂口（前实/后虚）")),
+               markersize=6.8, label="Monomer" if lang == "en" else "单体"),
     ]
+    if missing_guides:
+        handles_l.append(
+            Line2D([0], [0], color="#64748b", ls=":", lw=2.0,
+                   label="Missing/trunc." if lang == "en" else "缺失/截断")
+        )
+    if sep_connectors_3d:
+        handles_l.append(
+            Line2D([0], [0], color="#e11d48", ls="-", lw=2.1,
+                   label="Crack" if lang == "en" else "分离裂口")
+        )
     if closure_connectors_3d:
         handles_l.append(
-            Line2D([0], [0], color="#059669", ls="-", lw=2.0,
-                   label="Closure (— / --)" if lang == "en" else "新建闭合（前实/后虚）")
+            Line2D([0], [0], color="#059669", ls="-", lw=2.1,
+                   label="Closure" if lang == "en" else "新建闭合")
         )
     ax_fl.legend(
         handles=handles_l,
         loc="center left",
-        bbox_to_anchor=(0.375, 0.50),
-        ncol=2,
+        bbox_to_anchor=(0.395 if show_right_footer else 0.30, 0.50),
+        ncol=2 if show_right_footer else len(handles_l),
         frameon=False,
-        fontsize=6.5,
-        handlelength=1.40,
-        columnspacing=0.72,
-        labelspacing=0.22,
+        fontsize=8.8 if show_right_footer else 9.4,
+        handlelength=1.6,
+        columnspacing=1.1 if show_right_footer else 1.5,
+        labelspacing=0.30,
     )
 
-    ax_fr = fig.add_subplot(outer[1, 1])
-    ax_fr.set_xlim(0.0, 1.0)
-    ax_fr.set_ylim(0.0, 1.0)
-    ax_fr.set_axis_off()
-    ax_fr.add_patch(
-        FancyBboxPatch(
-            (0.0, 0.04), 1.0, 0.92,
-            boxstyle="round,pad=0.008,rounding_size=0.03",
-            facecolor="#f8f9fb", edgecolor="#d6dce2", linewidth=0.75,
-            transform=ax_fr.transAxes, zorder=0,
+    if show_right_footer:
+        ax_fr = fig.add_subplot(outer[1, 1])
+        ax_fr.set_xlim(0.0, 1.0)
+        ax_fr.set_ylim(0.0, 1.0)
+        ax_fr.set_axis_off()
+        ax_fr.add_patch(
+            FancyBboxPatch(
+                (0.0, 0.05), 1.0, 0.90,
+                boxstyle="round,pad=0.008,rounding_size=0.03",
+                facecolor="#f8fafc", edgecolor="#cbd5e1", linewidth=0.8,
+                transform=ax_fr.transAxes, zorder=0,
+            )
         )
-    )
-    handles_r = [
-        Rectangle((0, 0), 1, 1, facecolor="#fafbfd", edgecolor="#cbd5e1", linestyle="--", hatch="////",
-                  label="Absent / truncated span" if lang == "en" else "缺失 / 截断单体区域"),
-        Rectangle((0, 0), 1, 1, facecolor="#1a1040", edgecolor="#00e5ff", linewidth=1.6,
-                  label="Separated span" if lang == "en" else "横向分离区段"),
-        Line2D([0], [0], marker="*", color="none", markerfacecolor="#d49b00", markeredgecolor="#6e4e00",
-               markersize=7.0, label="Seam (row 1)" if lang == "en" else "接缝界面（第 1 行）"),
-    ]
-    if any_closure_ribbon:
-        ax_fr.text(
-            0.225, 0.88,
-            "C_new(z) = ρ_new / ρ_ref" if lang == "en" else "新建接触率 C_new(z) = ρ_new / ρ_ref",
-            fontsize=6.8, fontweight="bold", color="#065f46", ha="center", va="top",
-            transform=ax_fr.transAxes,
-        )
-        cax_cnew = ax_fr.inset_axes([0.04, 0.36, 0.37, 0.24])
-        cb_cn = fig.colorbar(
-            plt.cm.ScalarMappable(norm=closure_norm, cmap=CLOSURE_CMAP),
-            cax=cax_cnew,
-            orientation="horizontal",
-            ticks=[0.0, 0.5, 1.0],
-            extend="max",
-        )
-        cb_cn.ax.tick_params(labelsize=6.5, length=2.2, pad=1.2)
-        ax_fr.plot([0.455, 0.455], [0.14, 0.86], color="#d6dce2", lw=0.8, transform=ax_fr.transAxes, zorder=1)
-        ax_fr.legend(
-            handles=handles_r,
-            loc="center left",
-            bbox_to_anchor=(0.48, 0.50),
-            ncol=1,
-            frameon=False,
-            fontsize=6.6,
-            handlelength=1.45,
-            labelspacing=0.26,
-        )
-    else:
-        ax_fr.legend(
-            handles=handles_r,
-            loc="center",
-            bbox_to_anchor=(0.50, 0.50),
-            ncol=2,
-            frameon=False,
-            fontsize=7.0,
-            handlelength=1.5,
-            columnspacing=1.2,
-            labelspacing=0.40,
-        )
+        handles_r = []
+        if missing_whole or truncated_list:
+            handles_r.append(
+                Rectangle((0, 0), 1, 1, facecolor="#fafbfd", edgecolor="#cbd5e1", linestyle="--", hatch="////",
+                          label="Absent / truncated" if lang == "en" else "缺失 / 截断区域")
+            )
+        if any_closure_ribbon:
+            ax_fr.text(
+                0.23, 0.85,
+                "$C_{\\mathrm{new}}(z)$" if lang == "en" else "新建闭合 $C_{\\mathrm{new}}(z)$",
+                fontsize=9.2, fontweight="bold", color="#065f46", ha="center", va="top",
+                transform=ax_fr.transAxes,
+            )
+            cax_cnew = ax_fr.inset_axes([0.04, 0.26, 0.38, 0.26])
+            cb_cn = fig.colorbar(
+                plt.cm.ScalarMappable(norm=closure_norm, cmap=CLOSURE_CMAP),
+                cax=cax_cnew,
+                orientation="horizontal",
+                ticks=[0.0, 0.5, 1.0],
+                extend="max",
+            )
+            cb_cn.ax.tick_params(labelsize=8.8, length=2.8, pad=1.8)
+            if handles_r:
+                ax_fr.plot([0.46, 0.46], [0.16, 0.84], color="#cbd5e1", lw=0.8, transform=ax_fr.transAxes, zorder=1)
+                ax_fr.legend(
+                    handles=handles_r,
+                    loc="center left",
+                    bbox_to_anchor=(0.49, 0.50),
+                    ncol=1,
+                    frameon=False,
+                    fontsize=9.0,
+                    handlelength=1.6,
+                )
+        elif handles_r:
+            ax_fr.legend(
+                handles=handles_r,
+                loc="center",
+                bbox_to_anchor=(0.50, 0.50),
+                ncol=1,
+                frameon=False,
+                fontsize=9.2,
+                handlelength=1.6,
+            )
 
     sup_title = (
-        "S2  Simplified 3D Microtubule Geometry & Continuous Lateral Contact Retention"
+        "S2  3D geometry & lateral contact fraction"
         if (lang == "en" and use_q)
         else (
-            "S2  Simplified 3D Microtubule Geometry & Continuous Lateral Spacing"
+            "S2  3D geometry & lateral spacing"
             if lang == "en"
             else (
-                "S2  简化三维微管几何形态与连续横向接触保留率"
+                "S2  三维微管形态与横向接触保留率"
                 if use_q
-                else "S2  简化三维微管几何形态与连续横向间距"
+                else "S2  三维微管形态与横向间距"
             )
         )
     )
-    r0_tok = "R₀" if lang == "en" else "$R_0$"
     fig.suptitle(
-        f"{sup_title}   ·   t = {fr.time_ns:.3g} ns   ·   {r0_tok} = {r0:.2f} nm",
-        fontsize=11.0,
+        f"{sup_title}   ·   t = {fr.time_ns:g} ns",
+        fontsize=13.2,
         fontweight="bold",
+        color="#0f172a",
         y=0.968,
     )
     return _save_dual(fig, out_base, vector_fmt=vector_fmt)
@@ -1973,760 +1991,202 @@ def _extract_active_closure_spans(
     return active_rows
 
 
-def plot_t1_trajectory_overview(
-    result,
-    out_base: Path,
-    *,
-    lang: Literal["en", "zh"] = "en",
-    vector_fmt: Literal["pdf", "svg"] = "pdf",
-    show_reference_lines: bool = False,
-) -> dict[str, str]:
-    """Figure T1: Whole-MT Trajectory Overview with merged per-interface event timeline
-    (duration bars + onset CI whiskers + optional de novo closure row), unified (L)/(R)
-    legends on all 4 panels, and direct in-plot threshold & reference-window labels."""
-    _configure_style(lang)
-    t = np.array([fr.time_ns for fr in result.frame_results], dtype=np.float64)
-    win = _smoothing_window(t, 40)
-    t_lo = float(t[0]) if len(t) else 0.0
-    t_hi = float(t[-1]) if len(t) else 1.0
-    t_span = max(1e-6, t_hi - t_lo)
-    dt_med = float(np.median(np.diff(t))) if len(t) > 1 else 0.5
-    min_bar_w = max(dt_med, 0.008 * t_span)
+def _get_ilr_pct(mapping: dict, *, local: bool = False) -> float:
+    """Return ILR (%) from dict, falling back to 100 - CRR (%) for legacy cached results."""
+    ilr_key = "local_ILR_pct" if local else "ILR_pct"
+    crr_key = "local_CRR_pct" if local else "CRR_pct"
+    val = mapping.get(ilr_key)
+    if val is not None:
+        return float(val)
+    crr = mapping.get(crr_key)
+    if crr is not None:
+        return 100.0 - float(crr)
+    return float("nan")
 
-    def _series(key: str) -> np.ndarray:
-        return np.array(
-            [float(fr.summary_card[key]) if fr.summary_card.get(key) is not None else np.nan for fr in result.frame_results],
-            dtype=np.float64,
-        )
 
-    # 1. Group lateral events by entity_id (ordered by earliest t_onset_ns)
-    raw_events = sorted(result.lateral_events, key=lambda ev: (ev.t_onset_ns, ev.entity_id))
-    grouped_map: dict[str, list] = {}
-    for ev in raw_events:
-        grouped_map.setdefault(ev.entity_id, []).append(ev)
-    merged_lat_rows: list[tuple[str, list]] = sorted(
-        grouped_map.items(),
-        key=lambda item: (item[1][0].t_onset_ns, item[0]),
+def _fmt_signed_pct(val) -> str:
+    if val is None or not np.isfinite(val):
+        return "N/A"
+    fval = float(val)
+    return "0.0%" if abs(fval) < 0.05 else f"{fval:+.1f}%"
+
+
+def _ilr_scale(data):
+    vals = np.asarray(data, dtype=float)
+    finite = vals[np.isfinite(vals)]
+    lower = min(-20.0, float(np.floor(finite.min() / 10.0) * 10.0)) if finite.size else -20.0
+    upper = max(100.0, float(np.ceil(finite.max() / 10.0) * 10.0)) if finite.size else 100.0
+    cmap = plt.get_cmap("RdBu_r").copy()
+    cmap.set_bad("#d5d9df")
+    return cmap, TwoSlopeNorm(vmin=lower, vcenter=0.0, vmax=upper)
+
+
+def _s1_ilr_scale(data):
+    """Robust S1 local ILR scale: blue-teal (gain) -> warm cream (0%, visible on white) -> coral-crimson (loss)."""
+    vals = np.asarray(data, dtype=float)
+    finite = vals[np.isfinite(vals)]
+    cmap = LinearSegmentedColormap.from_list("ilr", ["#11466b", "#5ab6af", "#ffefbc", "#ed835f", "#91254b"])
+    cmap.set_bad("#d5d9df")
+    if not finite.size:
+        return cmap, TwoSlopeNorm(vmin=-50.0, vcenter=0.0, vmax=100.0), "neither"
+    p02 = float(np.percentile(finite, 2))
+    lower = max(-150.0, min(-50.0, float(np.floor(p02 / 10.0) * 10.0)))
+    extend = "min" if float(finite.min()) < lower - 1e-6 else "neither"
+    return cmap, TwoSlopeNorm(vmin=lower, vcenter=0.0, vmax=100.0), extend
+
+
+def _t2_ilr_ticks(vmin: float, vmax: float) -> list[float]:
+    vmin_i = int(round(vmin))
+    vmax_i = int(round(vmax))
+    neg_step = 25 if vmin_i >= -60 else 50
+    neg_ticks = sorted(range(-neg_step, vmin_i - 1, -neg_step))
+    if neg_ticks and (neg_ticks[0] - vmin_i) >= neg_step * 0.45:
+        neg_ticks = [vmin_i] + neg_ticks
+    elif not neg_ticks and vmin_i < 0:
+        neg_ticks = [vmin_i]
+    # Keep strictly inside [vmin_i, 0)
+    neg_ticks = [t for t in neg_ticks if vmin_i <= t < 0]
+
+    pos_ticks = [0, 50, 100]
+    if vmax_i > 100:
+        pos_step = 25 if vmax_i <= 150 else 50
+        hi_ticks = list(range(100 + pos_step, vmax_i, pos_step))
+        pos_ticks.extend(hi_ticks)
+        if vmax_i - pos_ticks[-1] >= pos_step * 0.45:
+            pos_ticks.append(vmax_i)
+    return neg_ticks + pos_ticks
+
+
+@_with_plot_style
+def plot_t1_trajectory_overview(result, out_base: Path, *, lang="en", vector_fmt="pdf", show_reference_lines=False):
+    """Four-panel raw trajectory overview (ILR + synced T axis, curvature, flattening, tip angle)."""
+    zh = lang == "zh"
+    frames = result.frame_results
+    times = np.array([fr.time_ns for fr in frames], dtype=np.float64)
+    fig, axes = _new_subplots(4, 1, sharex=True, figsize=(10.4, 9.2))
+    fig.subplots_adjust(left=0.105, right=0.885, hspace=0.34, top=0.905, bottom=0.075)
+    fig.suptitle(
+        "T1  整管轨迹总览" if zh else "T1  Whole-microtubule trajectory",
+        y=0.968, fontsize=13.5, fontweight="bold", color="#0f172a",
     )
 
-    # 2. Extract optional active de novo cross-gap closure rows across trajectory
-    closure_rows = _extract_active_closure_spans(result.frame_results, t)
+    ilr_vals = np.array([_get_ilr_pct(f.summary_card) for f in frames], dtype=np.float64)
+    t_vals = np.array([f.summary_card.get("T_nm_inv3", np.nan) for f in frames], dtype=np.float64)
+    kap_vals = np.array([f.summary_card.get("kappa_shaft_mag_nm_inv", np.nan) for f in frames], dtype=np.float64)
+    emax_vals = np.array([f.summary_card.get("e_memet_max", np.nan) for f in frames], dtype=np.float64)
+    emean_vals = np.array([f.summary_card.get("e_memet_mean", np.nan) for f in frames], dtype=np.float64)
+    tmax_vals = np.array([f.summary_card.get("theta_tip_max_deg", np.nan) for f in frames], dtype=np.float64)
+    tmean_vals = np.array([f.summary_card.get("theta_tip_mean_deg", np.nan) for f in frames], dtype=np.float64)
 
-    n_lat_rows = len(merged_lat_rows)
-    n_cls_rows = len(closure_rows)
-    n_strip_rows = n_lat_rows + n_cls_rows
-    has_strip = n_strip_rows > 0
-
-    strip_extra = (0.55 + 0.30 * n_strip_rows) if has_strip else 0.0
-    fig_h = 8.45 + strip_extra
-    fig = plt.figure(figsize=(9.8, fig_h), facecolor="white")
-
-    if has_strip:
-        strip_ratio = max(0.55, 0.24 * n_strip_rows + 0.28)
-        gs = fig.add_gridspec(
-            5, 1,
-            height_ratios=[strip_ratio, 1.35, 1.35, 1.35, 1.35],
-            left=0.115 if n_cls_rows else 0.095,
-            right=0.905,
-            top=0.920,
-            bottom=0.068,
-            hspace=0.45,
-        )
-        event_ax = fig.add_subplot(gs[0, 0])
-        axes = [fig.add_subplot(gs[i + 1, 0], sharex=event_ax) for i in range(4)]
+    # Panel 1: Whole-MT ILR (%) with synced secondary axis for T (nm^-3)
+    ax0 = axes[0]
+    ax0.plot(times, ilr_vals, color="#0072B2", lw=1.05, label="整管界面损失率" if zh else "Interface loss rate")
+    ax0.set_ylabel("ILR (%)", fontsize=11.0, color="#0072B2", labelpad=6)
+    ax0.set_title("整管界面损失率" if zh else "Interface loss rate", loc="left", fontsize=11.5, fontweight="bold", pad=5, color="#0f172a")
+    if np.isfinite(ilr_vals).any():
+        ax0.axhline(0.0, lw=0.95, ls="--", color="#64748b", zorder=1)
+        valid_both = np.isfinite(ilr_vals) & np.isfinite(t_vals) & ((100.0 - ilr_vals) > 1e-6)
+        if np.any(valid_both):
+            first_i = int(np.flatnonzero(valid_both)[0])
+            t0_scale = float(t_vals[first_i] / (1.0 - ilr_vals[first_i] / 100.0))
+            if np.isfinite(t0_scale) and t0_scale > 0:
+                ax0_r = ax0.twinx()
+                ax0_r.spines["top"].set_visible(False)
+                ax0_r.spines["right"].set_visible(True)
+                ax0_r.spines["right"].set_color("#475569")
+                ax0_r.spines["right"].set_linewidth(0.85)
+                y0_lo, y0_hi = ax0.get_ylim()
+                ax0_r.set_ylim(t0_scale * (1.0 - y0_lo / 100.0), t0_scale * (1.0 - y0_hi / 100.0))
+                ax0_r.yaxis.set_major_locator(MaxNLocator(4))
+                ax0_r.set_ylabel("$T$ (nm$^{-3}$)", fontsize=11.0, color="#475569", labelpad=7)
+                ax0_r.tick_params(axis="y", labelsize=9.8, colors="#475569")
+                ax0_r.ticklabel_format(axis="y", style="sci", scilimits=(-2, 4), useMathText=True)
     else:
-        gs = fig.add_gridspec(
-            4, 1,
-            height_ratios=[1.35, 1.35, 1.35, 1.35],
-            left=0.095,
-            right=0.905,
-            top=0.920,
-            bottom=0.072,
-            hspace=0.44,
-        )
-        event_ax = None
-        axes = [fig.add_subplot(gs[0, 0])]
-        for i in range(1, 4):
-            axes.append(fig.add_subplot(gs[i, 0], sharex=axes[0]))
+        ax0.text(0.5, 0.5, "N/A", transform=ax0.transAxes, ha="center", va="center", fontsize=10.5, color="#64748b")
 
-    diag = result.ref_window_diagnostics
+    # Panel 2: Shaft curvature
+    ax1 = axes[1]
+    ax1.plot(times, kap_vals, color="#009E73", lw=1.05, label="管身曲率" if zh else "Shaft curvature")
+    ax1.set_ylabel("$\\kappa_{\\mathrm{shaft}}$ (nm$^{-1}$)", fontsize=11.0, color="#009E73", labelpad=6)
+    ax1.set_title("管身曲率" if zh else "Shaft curvature", loc="left", fontsize=11.5, fontweight="bold", pad=5, color="#0f172a")
+    if not np.isfinite(kap_vals).any():
+        ax1.text(0.5, 0.5, "N/A", transform=ax1.transAxes, ha="center", va="center", fontsize=10.5, color="#64748b")
 
-    # --- Top Event Timeline Strip (Merged per interface + Duration + Optional Closure; no Onset CI whisker) ---
-    if event_ax is not None:
-        if diag is not None:
-            event_ax.axvspan(diag.ref_start_ns, diag.ref_end_ns, color="#e5e7eb", alpha=0.65, zorder=0)
+    # Panel 3: Cross-section flattening
+    ax2 = axes[2]
+    l_e1 = ax2.plot(times, emax_vals, color="#D55E00", lw=1.05, label="最大" if zh else "Max")
+    l_e2 = ax2.plot(times, emean_vals, color="#E69F00", lw=1.05, label="平均" if zh else "Mean")
+    ax2.set_ylabel("$e_{\\mathrm{Memet}}$", fontsize=11.0, color="#D55E00", labelpad=6)
+    ax2.set_title("截面扁平化" if zh else "Cross-section flattening", loc="left", fontsize=11.5, fontweight="bold", pad=5, color="#0f172a")
+    ax2.legend(handles=l_e1 + l_e2, loc="lower right", bbox_to_anchor=(1.0, 1.01), ncol=2, frameon=False, fontsize=10.0, handlelength=1.8, columnspacing=1.2)
+    if not (np.isfinite(emax_vals).any() or np.isfinite(emean_vals).any()):
+        ax2.text(0.5, 0.5, "N/A", transform=ax2.transAxes, ha="center", va="center", fontsize=10.5, color="#64748b")
 
-        strip_labels: list[str] = []
-        strip_styles: list[tuple[str, str]] = []  # (color, weight)
+    # Panel 4: Plus-end flaring angle
+    ax3 = axes[3]
+    l_t1 = ax3.plot(times, tmax_vals, color="#93346b", lw=1.05, label="最大" if zh else "Max")
+    l_t2 = ax3.plot(times, tmean_vals, color="#cc79a7", lw=1.05, label="平均" if zh else "Mean")
+    ax3.set_ylabel("$\\theta_{\\mathrm{tip}}$ (°)", fontsize=11.0, color="#93346b", labelpad=6)
+    ax3.set_title("正端外翻角" if zh else "Plus-end flaring angle", loc="left", fontsize=11.5, fontweight="bold", pad=5, color="#0f172a")
+    ax3.legend(handles=l_t1 + l_t2, loc="lower right", bbox_to_anchor=(1.0, 1.01), ncol=2, frameon=False, fontsize=10.0, handlelength=1.8, columnspacing=1.2)
+    if not (np.isfinite(tmax_vals).any() or np.isfinite(tmean_vals).any()):
+        ax3.text(0.5, 0.5, "N/A", transform=ax3.transAxes, ha="center", va="center", fontsize=10.5, color="#64748b")
 
-        for row_idx, (eid, ev_list) in enumerate(merged_lat_rows):
-            is_seam = any(getattr(ev, "lattice_kind", "") == "Seam" for ev in ev_list)
-            strip_labels.append(f"★ {eid}" if is_seam else eid)
-            strip_styles.append(("#8a6100", "bold") if is_seam else ("#1f2328", "normal"))
+    for ax in axes:
+        ax.grid(axis="y", color="#cbd5e1", alpha=0.35, lw=0.75)
+        ax.set_axisbelow(True)
+        ax.margins(x=0)
+        ax.tick_params(axis="both", labelsize=10.0, length=4.0, pad=4)
 
-            # Subtle horizontal row guide
-            event_ax.axhline(row_idx, color="#eef2f6", lw=0.75, zorder=0)
-
-            for ev in ev_list:
-                t_on = float(ev.t_onset_ns)
-                t_end = float(getattr(ev, "t_end_ns", t_on))
-                if not np.isfinite(t_end) or t_end < t_on:
-                    t_end = t_on
-                bar_hi = max(t_end, min(t_hi, t_on + min_bar_w))
-                # Clean solid coral/crimson duration bar [t_onset, t_end] (left edge = exact onset)
-                event_ax.hlines(
-                    row_idx, t_on, bar_hi,
-                    color="#d94841", lw=6.4, alpha=0.88, capstyle="butt", zorder=3,
-                )
-
-        if n_lat_rows > 0 and n_cls_rows > 0:
-            event_ax.axhline(n_lat_rows - 0.5, color="#94a3b8", ls="--", lw=0.85, zorder=2)
-
-        for k_c, crow in enumerate(closure_rows):
-            row_idx = n_lat_rows + k_c
-            lbl = f"{crow['interface_id']} [Closure]" if lang == "en" else f"{crow['interface_id']} [闭合]"
-            strip_labels.append(lbl)
-            strip_styles.append(("#047857", "bold"))
-            event_ax.axhline(row_idx, color="#eef2f6", lw=0.75, zorder=0)
-            for s0, s1 in crow["spans"]:
-                event_ax.hlines(
-                    row_idx, s0, s1,
-                    color="#059669", lw=6.4, alpha=0.90, capstyle="butt", zorder=3,
-                )
-
-        event_ax.set_yticks(range(n_strip_rows))
-        event_ax.set_yticklabels(strip_labels, fontsize=8.0)
-        for tlbl, (col, wt) in zip(event_ax.get_yticklabels(), strip_styles):
-            tlbl.set_color(col)
-            tlbl.set_fontweight(wt)
-        event_ax.set_ylim(n_strip_rows - 0.5, -0.5)
-        event_ax.spines[["left", "bottom"]].set_visible(False)
-        event_ax.tick_params(left=False, bottom=False, labelbottom=False)
-
-        if diag is not None:
-            if lang == "en":
-                strip_title = (
-                    "Event timeline (BH-FDR q < 0.05 vs. Ref & de novo closure)"
-                    if n_cls_rows
-                    else "Lateral opening timeline (BH-FDR q < 0.05 vs. Ref)"
-                )
-            else:
-                strip_title = (
-                    "关键事件时间线（相对参考窗 BH-FDR q < 0.05 与新建闭合）"
-                    if n_cls_rows
-                    else "横向开裂事件时间线（相对参考窗 BH-FDR q < 0.05）"
-                )
-        else:
-            if lang == "en":
-                strip_title = (
-                    "Event timeline (opening & de novo closure)"
-                    if n_cls_rows
-                    else "Lateral opening timeline"
-                )
-            else:
-                strip_title = (
-                    "关键事件时间线（横向开裂与新建闭合）"
-                    if n_cls_rows
-                    else "横向开裂事件时间线"
-                )
-        event_ax.set_title(strip_title, loc="left", fontsize=8.8, fontweight="bold", pad=16.0)
-
-        # Inline event-strip legend right-aligned above the strip (clean Gantt-bar style)
-        ev_handles = [
-            Line2D([0], [0], color="#d94841", lw=5.6, solid_capstyle="butt",
-                   label="Separated duration" if lang == "en" else "持续分离期"),
-        ]
-        if n_cls_rows:
-            ev_handles.append(
-                Line2D([0], [0], color="#059669", lw=5.6, solid_capstyle="butt",
-                       label="De novo closure" if lang == "en" else "跨缺口闭合")
-            )
-        event_ax.legend(
-            handles=ev_handles,
-            loc="lower right",
-            bbox_to_anchor=(1.0, 1.04),
-            ncol=len(ev_handles),
-            frameon=False,
-            fontsize=7.7,
-            handlelength=1.45,
-            columnspacing=1.1,
-            handletextpad=0.45,
-            borderaxespad=0.0,
-        )
-
-    # Background shading (reference window) & subtle vertical onset guides across all 4 panels
-    earliest_lat_onsets = [ev_list[0].t_onset_ns for _, ev_list in merged_lat_rows]
-    closure_onsets = [crow["first_onset_ns"] for crow in closure_rows]
-    for idx_p, ax in enumerate(axes):
-        ax.yaxis.grid(True, linestyle=":", linewidth=0.6, color="#cbd5e1", alpha=0.55, zorder=0)
-        if diag is not None:
-            ax.axvspan(diag.ref_start_ns, diag.ref_end_ns, color="#e5e7eb", alpha=0.65, zorder=0)
-        for t_on in earliest_lat_onsets:
-            ax.axvline(t_on, ls="--", lw=0.70, color="#b13a33", alpha=0.32, zorder=1)
-        for t_c in closure_onsets:
-            ax.axvline(t_c, ls="--", lw=0.80, color="#059669", alpha=0.44, zorder=1)
-        if idx_p < 3:
-            ax.tick_params(labelbottom=False)
-
-    # Direct in-plot reference window tag in Panel 1
-    if diag is not None:
-        ref_tag = (
-            f"← Ref ({diag.ref_start_ns:.3g}–{diag.ref_end_ns:.3g} ns)"
-            if lang == "en"
-            else f"← 参考窗 ({diag.ref_start_ns:.3g}–{diag.ref_end_ns:.3g} ns)"
-        )
-        axes[0].text(
-            diag.ref_end_ns + 0.010 * t_span,
-            0.96,
-            ref_tag,
-            transform=axes[0].get_xaxis_transform(),
-            ha="left",
-            va="top",
-            fontsize=7.4,
-            color="#475569",
-            bbox={"facecolor": "white", "edgecolor": "#cbd5e1", "alpha": 0.88, "pad": 1.4, "lw": 0.6},
-            zorder=7,
-        )
-
-    def _unified_panel_legend(ax, handles):
-        ax.legend(
-            handles=handles,
-            loc="lower left",
-            bbox_to_anchor=(0.0, 1.03),
-            borderaxespad=0.0,
-            frameon=False,
-            ncol=len(handles),
-            fontsize=8.0,
-            handlelength=1.8,
-            columnspacing=1.35,
-            handletextpad=0.45,
-        )
-
-    # --- Panel 1: Global Q_lat (L) & Max Δd_perp (R) ---
-    q_lat = _series("Q_lat_mean")
-    max_dd = np.asarray(
-        [
-            max(
-                (
-                    float(im["delta_d_perp_max_nm"])
-                    for im in (getattr(fr, "interface_metrics", None) or [])
-                    if im.get("kind") != "open_boundary"
-                    and im.get("delta_d_perp_max_nm") is not None
-                    and np.isfinite(float(im["delta_d_perp_max_nm"]))
-                ),
-                default=0.0,
-            )
-            for fr in result.frame_results
-        ],
-        dtype=np.float64,
-    )
-    axes[0].plot(t, q_lat, color=OKABE_ITO[0], alpha=0.22, lw=0.75)
-    l0_q, = axes[0].plot(
-        t, _moving_average(q_lat, win), color=OKABE_ITO[0], lw=1.85,
-        label="Q_lat mean (L)" if lang == "en" else "平均 Q_lat (左)",
-    )
-    axes[0].set_ylabel("Q_lat", color=OKABE_ITO[0], fontsize=9.0)
-    axes[0].set_ylim(-0.05, 1.08)
-    ax0r = axes[0].twinx()
-    ax0r.spines["top"].set_visible(False)
-    ax0r.plot(t, max_dd, color=OKABE_ITO[1], alpha=0.22, lw=0.75)
-    l0_dd, = ax0r.plot(
-        t, _moving_average(max_dd, win), color=OKABE_ITO[1], lw=1.55, ls="-.",
-        label="Max Δd_perp (R)" if lang == "en" else "最大横向分离 Δd_perp (右)",
-    )
-    ax0r.set_ylabel("Max Δd_perp (nm)" if lang == "en" else "最大横向分离 (nm)", color=OKABE_ITO[1], fontsize=9.0)
-    fin_dd = max_dd[np.isfinite(max_dd)]
-    y_hi_dd = float(np.max(fin_dd)) if fin_dd.size else 0.0
-    ymax_dd = max(1.5, 1.15 * y_hi_dd)
-    ax0r.set_ylim(-0.05 * ymax_dd, ymax_dd)
-    _unified_panel_legend(axes[0], [l0_q, l0_dd])
-
-    # --- Panel 2: RMSD_ref (L) & Whole-Shaft Curvature |κ_shaft| (R) ---
-    rmsd = _series("rmsd_ref_nm")
-    ks = _series("kappa_shaft_mag_nm_inv")
-    axes[1].plot(t, rmsd, color=OKABE_ITO[0], alpha=0.22, lw=0.75)
-    l1_r, = axes[1].plot(
-        t, _moving_average(rmsd, win), color=OKABE_ITO[0], lw=1.85,
-        label="RMSD_ref (L)" if lang == "en" else "RMSD_ref (左)",
-    )
-    axes[1].set_ylabel("RMSD (nm)", color=OKABE_ITO[0], fontsize=9.0)
-    ax1r = axes[1].twinx()
-    ax1r.spines["top"].set_visible(False)
-    ax1r.plot(t, ks, color=OKABE_ITO[2], alpha=0.22, lw=0.75)
-    l1_ks, = ax1r.plot(
-        t, _moving_average(ks, win), color=OKABE_ITO[2], lw=1.65,
-        label="|κ_shaft| (R)" if lang == "en" else "|κ_shaft| 整管弯曲 (右)",
-    )
-    curv_unit = "|κ_shaft| (nm⁻¹)" if lang == "en" else r"整管曲率 |κ_shaft| ($\mathrm{nm}^{-1}$)"
-    ax1r.set_ylabel(curv_unit, color=OKABE_ITO[2], fontsize=9.0)
-    _unified_panel_legend(axes[1], [l1_r, l1_ks])
-
-    # --- Panel 3: Cross-section Flattening e_Memet (single-axis, clean) ---
-    emax = _series("e_memet_max")
-    emean = _series("e_memet_mean")
-    axes[2].plot(t, emax, color=OKABE_ITO[1], alpha=0.22, lw=0.75)
-    mode = result.frame_results[0].summary_card.get("slice_coordinate_mode", "")
-    emax_lbl = (
-        ("e_max (PTF)" if mode == "local_ptf" else "e_max")
-        if lang == "en"
-        else ("最大压扁度 e_max (PTF)" if mode == "local_ptf" else "最大压扁度 e_max")
-    )
-    l2_em, = axes[2].plot(t, _moving_average(emax, win), color=OKABE_ITO[1], lw=1.85, label=emax_lbl)
-    l2_ea, = axes[2].plot(
-        t, _moving_average(emean, win), color=OKABE_ITO[4], lw=1.45, ls="--",
-        label="e_mean" if lang == "en" else "平均压扁度 e_mean",
-    )
-    obs_e = emax[np.isfinite(emax)]
-    e_bot = min(0.0, float(np.nanmin(emean)) - 0.005) if np.any(np.isfinite(emean)) else 0.0
-    if show_reference_lines:
-        axes[2].axhline(0.15, ls=":", lw=0.95, color="#64748b", zorder=2)
-        axes[2].axhline(2.0 / 9.0, ls="--", lw=1.0, color="#b91c1c", zorder=2)
-        e_top = max(0.258, float(obs_e.max()) * 1.14) if obs_e.size else 0.258
-        axes[2].text(
-            0.992, 0.15 + 0.004,
-            "0.15 (moderate)" if lang == "en" else "0.15 中度压扁",
-            transform=axes[2].get_yaxis_transform(), ha="right", va="bottom",
-            fontsize=7.2, color="#475569",
-            bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.78, "pad": 0.6},
-            zorder=6,
-        )
-        axes[2].text(
-            0.992, 2.0 / 9.0 + 0.004,
-            "0.222 (Brazier)" if lang == "en" else "0.222 屈曲临界",
-            transform=axes[2].get_yaxis_transform(), ha="right", va="bottom",
-            fontsize=7.2, fontweight="bold", color="#b91c1c",
-            bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.82, "pad": 0.6},
-            zorder=6,
-        )
-    else:
-        e_top = max(0.05, float(obs_e.max()) * 1.15) if obs_e.size else 0.20
-    axes[2].set_ylim(e_bot, e_top)
-    axes[2].set_ylabel("e_Memet", color="#222222", fontsize=9.0)
-    _unified_panel_legend(axes[2], [l2_em, l2_ea])
-
-    # --- Panel 4: Tip Angle (unified pink family; optional reference lines & flaring %) ---
-    tip_max = _series("theta_tip_max_deg")
-    tip_mean = _series("theta_tip_mean_deg")
-    axes[3].plot(t, tip_max, color=OKABE_ITO[3], alpha=0.22, lw=0.75)
-    tip_max_lbl = (
-        ("θ_tip max (L)" if show_reference_lines else "θ_tip max")
-        if lang == "en"
-        else ("最大末端倾角 θ_tip max (左)" if show_reference_lines else "最大末端倾角 θ_tip max")
-    )
-    tip_mean_lbl = (
-        ("θ_tip mean (L)" if show_reference_lines else "θ_tip mean")
-        if lang == "en"
-        else ("平均末端倾角 θ_tip mean (左)" if show_reference_lines else "平均末端倾角 θ_tip mean")
-    )
-    l3_tm, = axes[3].plot(t, _moving_average(tip_max, win), color=OKABE_ITO[3], lw=1.85, label=tip_max_lbl)
-    l3_ta, = axes[3].plot(
-        t, _moving_average(tip_mean, win), color=OKABE_ITO[3], lw=1.45, ls="--", alpha=0.88,
-        label=tip_mean_lbl,
-    )
-    obs_tip = tip_max[np.isfinite(tip_max)]
-    tip_bot = min(-0.5, float(np.nanmin(tip_mean)) - 1.0) if np.any(np.isfinite(tip_mean)) else 0.0
-    axes[3].set_ylabel("Tip Angle (°)" if lang == "en" else "末端倾角 (°)", color=OKABE_ITO[3], fontsize=9.0)
-    axes[3].set_xlabel("Time (ns)" if lang == "en" else "时间 (ns)", fontsize=9.2)
-
-    right_pct_axes: list[tuple] = []
-    if show_reference_lines:
-        fflare = _series("f_flare") * 100.0
-        axes[3].axhline(12.0, ls=":", lw=0.95, color="#64748b", zorder=2)
-        axes[3].axhline(20.0, ls="--", lw=1.0, color="#b91c1c", zorder=2)
-        tip_top = max(24.5, float(obs_tip.max()) * 1.15) if obs_tip.size else 24.5
-        axes[3].text(
-            0.992, 12.0 + 0.45,
-            "12° (onset)" if lang == "en" else "12° 起始外翻",
-            transform=axes[3].get_yaxis_transform(), ha="right", va="bottom",
-            fontsize=7.2, color="#475569",
-            bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.78, "pad": 0.6},
-            zorder=6,
-        )
-        axes[3].text(
-            0.992, 20.0 + 0.45,
-            "20° (strong)" if lang == "en" else "20° 显著外翻",
-            transform=axes[3].get_yaxis_transform(), ha="right", va="bottom",
-            fontsize=7.2, fontweight="bold", color="#b91c1c",
-            bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.82, "pad": 0.6},
-            zorder=6,
-        )
-        ax3r = axes[3].twinx()
-        ax3r.spines["top"].set_visible(False)
-        l3_ff, = ax3r.plot(
-            t, _moving_average(fflare, win), color=OKABE_ITO[2], lw=1.45,
-            label="Flaring PFs % (R)" if lang == "en" else "外翻原丝比例 % (右)",
-        )
-        ax3r.set_ylabel("Flaring PFs (%)" if lang == "en" else "外翻原丝 (%)", color=OKABE_ITO[2], fontsize=9.0)
-        _unified_panel_legend(axes[3], [l3_tm, l3_ta, l3_ff])
-        right_pct_axes.append((ax3r, fflare))
-    else:
-        tip_top = max(5.0, float(obs_tip.max()) * 1.15) if obs_tip.size else 15.0
-        _unified_panel_legend(axes[3], [l3_tm, l3_ta])
-    axes[3].set_ylim(tip_bot, tip_top)
-
-    for axis, values in right_pct_axes:
-        observed = values[np.isfinite(values)]
-        axis.set_ylim(0, min(100.0, max(1.0, 1.15 * observed.max())) if observed.size else 1.0)
-
-    x_pad = max(0.5, 0.015 * t_span)
-    axes[0].set_xlim(t_lo - x_pad, t_hi + x_pad)
-
-    title = "T1  Whole-microtubule trajectory overview" if lang == "en" else "T1  微管整体动力学演化总览"
-    fig.suptitle(title, fontsize=11.2, fontweight="bold", y=0.976)
-
-    if diag is not None:
-        foot_note = (
-            f"Gray shading = reference window ({diag.ref_start_ns:.3g}–{diag.ref_end_ns:.3g} ns)   ·   "
-            f"Faint curves = raw frames, bold curves = smoothed trend   ·   (L)/(R) = left/right y-axis"
-            if lang == "en"
-            else f"灰色阴影 = 参考时间窗 ({diag.ref_start_ns:.3g}–{diag.ref_end_ns:.3g} ns)   ·   "
-                 f"浅色细线 = 原始帧，粗线 = 平滑趋势   ·   (左)/(右) = 对应纵轴"
-        )
-    else:
-        foot_note = (
-            "Faint curves = raw frames, bold curves = smoothed trend   ·   (L)/(R) = left/right y-axis"
-            if lang == "en"
-            else "浅色细线 = 原始帧，粗线 = 平滑趋势   ·   (左)/(右) = 对应纵轴"
-        )
-    fig.text(0.50, 0.014, foot_note, ha="center", va="bottom", fontsize=7.6, color="#475569")
-
+    axes[-1].set_xlabel("时间 (ns)" if zh else "Time (ns)", fontsize=11.8, labelpad=6, color="#0f172a")
     return _save_dual(fig, out_base, vector_fmt=vector_fmt)
 
 
-def plot_t2_interface_kymograph(
-    result,
-    out_base: Path,
-    *,
-    lang: Literal["en", "zh"] = "en",
-    vector_fmt: Literal["pdf", "svg"] = "pdf",
-) -> dict[str, str]:
-    """Figure T2: Interface x Time Dual Kymograph (Delta d_perp max & Q_lat min, Seam row 0)
-    with same-pair separation outlines, quantitative peak bars, and linked de novo cross-gap closure strip."""
-    _configure_style(lang)
-    t = np.array([fr.time_ns for fr in result.frame_results], dtype=np.float64)
-    ordered = _ordered_interfaces_seam_top(result.frame_results[0].interface_metrics)
+@_with_plot_style
+def plot_t2_interface_kymograph(result, out_base: Path, *, lang="en", vector_fmt="pdf"):
+    """Single interface-by-time map. Missing baselines stay undefined."""
+    zh = lang == "zh"
+    frames = result.frame_results
+    ordered = _ordered_interfaces_seam_top(frames[0].interface_metrics)
     ids = [im["interface_id"] for im in ordered]
-    n_if, n_f = len(ids), len(t)
-
-    mat_dd = np.full((n_if, n_f), np.nan, dtype=np.float64)
-    mat_q = np.full((n_if, n_f), np.nan, dtype=np.float64)
-    mat_sep = np.zeros((n_if, n_f), dtype=bool)
-    labels: list[str] = []
-    seam_rows: set[int] = set()
-    open_rows: set[int] = set()
-    for r, im0 in enumerate(ordered):
-        lbl = im0["interface_id"]
-        if im0.get("lattice_kind") == "Seam":
-            lbl = f"★ {lbl}"
-            seam_rows.add(r)
-        elif im0.get("kind") == "open_boundary":
-            lbl = f"{lbl} [Open]" if lang == "en" else f"{lbl} [开放]"
-            open_rows.add(r)
-        labels.append(lbl)
-    id_to_r = {iid: r for r, iid in enumerate(ids)}
-
-    for c, fr in enumerate(result.frame_results):
-        for im in fr.interface_metrics:
-            r = id_to_r[im["interface_id"]]
-            if im.get("kind") == "open_boundary":
-                mat_dd[r, c] = im["open_chord_delta_nm"]
-            else:
-                mat_dd[r, c] = im["delta_d_perp_max_nm"]
-                mat_q[r, c] = im["Q_lat_min"]
-                n_sep_pairs = int(im.get("n_separated_pairs", im.get("n_pairs_separated", 0)) or 0)
-                if n_sep_pairs > 0:
-                    mat_sep[r, c] = True
-
-    # Collect active/tracked de novo cross-gap closure boundaries across frames
-    cls_meta: dict[str, dict] = {}
-    for fr in result.frame_results:
-        for cm in (getattr(fr, "closure_metrics", None) or []):
-            cid = str(cm.get("interface_id", ""))
-            if not cid:
-                continue
-            entry = cls_meta.setdefault(
-                cid,
-                {
-                    "source_kind": str(cm.get("source_kind", "")),
-                    "any_contacts": False,
-                },
-            )
-            if int(cm.get("n_closure_contacts", 0) or 0) > 0:
-                entry["any_contacts"] = True
-
-    cls_ids = [
-        cid for cid, meta in cls_meta.items()
-        if meta["source_kind"] == "truncated_pf" or meta["any_contacts"]
-    ]
-    n_cls = len(cls_ids)
-    has_closure = n_cls > 0
-
-    mat_w_open = np.full((n_cls, n_f), np.nan, dtype=np.float64)
-    mat_c_new = np.full((n_cls, n_f), np.nan, dtype=np.float64)
-    if has_closure:
-        cid_to_r = {cid: r for r, cid in enumerate(cls_ids)}
-        for c, fr in enumerate(result.frame_results):
-            for cm in (getattr(fr, "closure_metrics", None) or []):
-                cid = str(cm.get("interface_id", ""))
-                if cid in cid_to_r:
-                    rc = cid_to_r[cid]
-                    w_val = cm.get("min_gap_d_perp_nm", float("nan"))
-                    c_val = cm.get("c_new_max", float("nan"))
-                    mat_w_open[rc, c] = float(w_val) if w_val is not None else np.nan
-                    mat_c_new[rc, c] = float(c_val) if c_val is not None else np.nan
-
-    # Layout via explicit GridSpec for generous spacing and exact time-axis alignment
-    width_ratios = [1.0, 0.022, 0.032, 0.130, 1.0, 0.022, 0.032, 0.120, 0.39]
-    if has_closure:
-        fig_h = 6.55 + 0.38 * max(0, n_cls - 1)
-        main_h = max(3.6, 0.31 * max(n_if, 1))
-        height_ratios = [main_h, 0.68, 0.50 * n_cls, 0.68, 0.16]
-        fig = plt.figure(figsize=(11.4, fig_h))
-        gs = fig.add_gridspec(
-            5, 9,
-            width_ratios=width_ratios,
-            height_ratios=height_ratios,
-            left=0.145, right=0.975, top=0.878, bottom=0.105,
-            wspace=0.0, hspace=0.0,
-        )
-    else:
-        fig = plt.figure(figsize=(11.4, 5.05))
-        gs = fig.add_gridspec(
-            1, 9,
-            width_ratios=width_ratios,
-            left=0.120, right=0.975, top=0.855, bottom=0.165,
-            wspace=0.0, hspace=0.0,
-        )
-
-    ax1 = fig.add_subplot(gs[0, 0])
-    cax1 = fig.add_subplot(gs[0, 2])
-    ax2 = fig.add_subplot(gs[0, 4], sharex=ax1)
-    cax2 = fig.add_subplot(gs[0, 6])
-    ax3 = fig.add_subplot(gs[0, 8])
-
-    # Panel 1 (Left): Max Δd_perp (nm)
-    cmap1 = plt.get_cmap("YlOrRd").copy()
-    cmap1.set_bad(color="#EBEBEB")
-    im1 = _time_heatmap(ax1, t, mat_dd, cmap1, Normalize(0.0, 2.0))
-    ax1.set_yticks(range(n_if))
-    ax1.set_yticklabels(labels, fontsize=8.0)
-    for r, tick_lbl in enumerate(ax1.get_yticklabels()):
-        if r in seam_rows:
+    labels = [("★ " if im["lattice_kind"] == "Seam" else "") + im["interface_id"] for im in ordered]
+    data = np.full((len(ids), len(frames)), np.nan)
+    for c, fr in enumerate(frames):
+        values = {im["interface_id"]: _get_ilr_pct(im) for im in fr.interface_metrics}
+        data[:, c] = [values.get(key, np.nan) for key in ids]
+    fig, ax = _new_subplots(figsize=(11.2, 5.4))
+    fig.subplots_adjust(left=0.145, right=0.955, bottom=0.145, top=0.855)
+    cmap, norm = _ilr_scale(data)
+    mesh = _time_heatmap(ax, np.array([fr.time_ns for fr in frames]), data, cmap, norm)
+    ax.set_yticks(range(len(ids)), labels, fontsize=10.4)
+    for im_rec, tick_lbl in zip(ordered, ax.get_yticklabels()):
+        if im_rec["lattice_kind"] == "Seam":
             tick_lbl.set_fontweight("bold")
             tick_lbl.set_color("#8a5a00")
-        elif r in open_rows:
-            tick_lbl.set_color("#475569")
-            tick_lbl.set_fontstyle("italic")
-    has_open = bool(open_rows)
-    ax1.set_title(
-        ("Max Δd_perp / open Δchord (nm)" if has_open else "Max Δd_perp (nm)")
-        if lang == "en"
-        else ("最大横向伸长 Δd_perp / 开放弦长 (nm)" if has_open else "最大横向伸长 Δd_perp (nm)"),
-        fontsize=9.6, fontweight="bold", pad=8, color="#1e293b",
-    )
-    cb1 = fig.colorbar(im1, cax=cax1, extend="both")
-    cb1.ax.tick_params(labelsize=7.6)
-    cb1.set_ticks([0.0, 0.5, 1.0, 1.5, 2.0])
-
-    # Panel 2 (Middle): Min Q_lat + crisp cyan outlines around same-pair separated spans
-    cmap2 = plt.get_cmap("magma").copy()
-    cmap2.set_bad(color="#EBEBEB")
-    im2 = _time_heatmap(ax2, t, mat_q, cmap2, Normalize(0.0, 1.0))
-    ax2.set_yticks(range(n_if))
-    ax2.set_yticklabels([])
-    ax2.set_title(
-        "Min Q_lat" if lang == "en" else "最小接触保留率 Min Q_lat",
-        fontsize=9.6, fontweight="bold", pad=8, color="#1e293b",
-    )
-    cb2 = fig.colorbar(im2, cax=cax2)
-    cb2.ax.tick_params(labelsize=7.6)
-    cb2.set_ticks([0.0, 0.25, 0.50, 0.75, 1.0])
-
-    edges = _time_cell_edges(t)
-    for r in range(n_if):
-        row_mask = mat_sep[r]
-        if not np.any(row_mask):
-            continue
-        padded = np.r_[False, row_mask, False]
-        starts = np.flatnonzero(~padded[:-1] & padded[1:])
-        ends = np.flatnonzero(padded[:-1] & ~padded[1:])
-        for c0, c1 in zip(starts, ends):
-            x0 = float(edges[c0])
-            x1 = float(edges[c1])
-            ax2.add_patch(
-                Rectangle(
-                    (x0, r - 0.46),
-                    max(x1 - x0, 1e-9),
-                    0.92,
-                    facecolor="none",
-                    edgecolor="#00e5ff",
-                    linewidth=1.35,
-                    zorder=5,
-                )
-            )
-
-    # Subtle row separator gridlines + Seam row divider across main panels
-    for ax_m in (ax1, ax2):
-        for y_sep in range(n_if - 1):
-            ax_m.axhline(y_sep + 0.5, color="#ffffff", lw=0.45, alpha=0.22, zorder=3)
-        if 0 in seam_rows and n_if > 1:
-            ax_m.axhline(0.5, color="#b45309", lw=0.9, ls="--", alpha=0.72, zorder=4)
-        ax_m.tick_params(axis="x", labelsize=8.0)
-
-    # Panel 3 (Right): Quantitative Peak Δd_perp bar chart
-    peaks: list[tuple[int, float, bool]] = []
-    for r in range(n_if):
-        row_vals = mat_dd[r]
-        finite = row_vals[np.isfinite(row_vals)]
-        if finite.size:
-            peaks.append((r, float(np.max(finite)), bool(np.any(mat_sep[r]))))
-    max_peak = max((h for _, h, _ in peaks), default=1.0)
-    xlim_max = max(max_peak, 1.0) * 1.32
-    for r, h, is_sep in peaks:
-        if is_sep:
-            bar_color, edge_color = "#d55e00", "#a63e00"
-            txt_color, txt_weight = "#b33c00", "bold"
-        elif r in open_rows:
-            bar_color, edge_color = "#94a3b8", "#64748b"
-            txt_color, txt_weight = "#475569", "normal"
         else:
-            bar_color, edge_color = "#cbd5e1", "#94a3b8"
-            txt_color, txt_weight = "#475569", "normal"
-        ax3.barh(r, max(h, 0.0), color=bar_color, edgecolor=edge_color, linewidth=0.55, height=0.68, zorder=3)
-        ax3.text(
-            max(h, 0.0) + 0.025 * xlim_max,
-            r,
-            f"{h:.2f}",
-            va="center",
-            ha="left",
-            fontsize=7.4,
-            fontweight=txt_weight,
-            color=txt_color,
-        )
-    ax3.set_xlim(0.0, xlim_max)
-    ax3.set_ylim(max(n_if, 1) - 0.5, -0.5)
-    ax3.set_yticks([])
-    ax3.xaxis.grid(True, linestyle=":", linewidth=0.6, alpha=0.45, color="#94a3b8", zorder=0)
-    ax3.set_axisbelow(True)
-    ax3.spines["top"].set_visible(False)
-    ax3.spines["right"].set_visible(False)
-    ax3.spines["left"].set_color("#cbd5e1")
-    ax3.tick_params(axis="x", labelsize=7.6)
-    if not has_closure:
-        ax3.set_xlabel("nm", fontsize=8.4)
-    ax3.set_title("Peak (nm)" if lang == "en" else "峰值 (nm)", fontsize=9.6, fontweight="bold", pad=8, color="#1e293b")
-    if 0 in seam_rows and n_if > 1:
-        ax3.axhline(0.5, color="#b45309", lw=0.85, ls="--", alpha=0.55, zorder=2)
-
-    if has_closure:
-        # Hide main heatmap x-tick labels; shared physical time axis lives on the linked bottom closure strip
-        ax1.tick_params(axis="x", labelbottom=False)
-        ax2.tick_params(axis="x", labelbottom=False)
-
-        ax_w = fig.add_subplot(gs[2, 0], sharex=ax1)
-        ax_c = fig.add_subplot(gs[2, 4], sharex=ax2)
-        ax_cp = fig.add_subplot(gs[2, 8])
-        cax_w = fig.add_subplot(gs[4, 0])
-        cax_c = fig.add_subplot(gs[4, 4])
-
-        cls_labels = [f"{cid} [Closure]" if lang == "en" else f"{cid} [闭合]" for cid in cls_ids]
-
-        # Left closure panel: Min cross-gap width W_open (nm)
-        cmap_w = plt.get_cmap("GnBu_r").copy()
-        cmap_w.set_bad(color="#f1f5f9")
-        im_w = _time_heatmap(ax_w, t, mat_w_open, cmap_w, Normalize(5.0, 11.5))
-        ax_w.set_yticks(range(n_cls))
-        ax_w.set_yticklabels(cls_labels, fontsize=8.1, fontweight="bold", color="#047857")
-        ax_w.tick_params(axis="x", labelsize=8.0)
-        ax_w.set_xlabel("Time (ns)" if lang == "en" else "时间 (ns)", fontsize=8.8, labelpad=3)
-        ax_w.set_title(
-            "Min cross-gap width W_open (nm)" if lang == "en" else "跨缺口最小宽度 W_open (nm)",
-            loc="left", fontsize=8.8, fontweight="bold", color="#047857", pad=5,
-        )
-        for sp in ax_w.spines.values():
-            sp.set_edgecolor("#047857")
-            sp.set_linewidth(0.85)
-        cb_w = fig.colorbar(im_w, cax=cax_w, orientation="horizontal", extend="both")
-        cb_w.set_ticks([5.0, 7.0, 9.0, 11.0])
-        cb_w.ax.tick_params(labelsize=7.3, pad=1.5)
-        cb_w.set_label(
-            "W_open (nm)  [darker = tighter closure]" if lang == "en" else "W_open (nm) [越深越闭合]",
-            fontsize=7.4, color="#334155", labelpad=2,
-        )
-
-        # Middle closure panel: Max C_new(t) = rho_new / rho_ref
-        cmap_c = CLOSURE_CMAP.copy()
-        cmap_c.set_bad(color="#f1f5f9")
-        im_c = _time_heatmap(ax_c, t, mat_c_new, cmap_c, Normalize(0.0, 1.0))
-        ax_c.set_yticks(range(n_cls))
-        ax_c.set_yticklabels([])
-        ax_c.tick_params(axis="x", labelsize=8.0)
-        ax_c.set_xlabel("Time (ns)" if lang == "en" else "时间 (ns)", fontsize=8.8, labelpad=3)
-        ax_c.set_title(
-            "De novo closure C_new(t) = ρ_new / ρ_ref" if lang == "en" else "新生跨缺口闭合度 C_new(t) = ρ_new / ρ_ref",
-            loc="left", fontsize=8.8, fontweight="bold", color="#047857", pad=5,
-        )
-        for sp in ax_c.spines.values():
-            sp.set_edgecolor("#047857")
-            sp.set_linewidth(0.85)
-        cb_c = fig.colorbar(im_c, cax=cax_c, orientation="horizontal", extend="max")
-        cb_c.set_ticks([0.0, 0.25, 0.50, 0.75, 1.0])
-        cb_c.ax.tick_params(labelsize=7.3, pad=1.5)
-        cb_c.set_label(
-            "C_new  [0 = open, 1 = native-like]" if lang == "en" else "C_new [0 = 敞开, 1 = 达原生密度]",
-            fontsize=7.4, color="#334155", labelpad=2,
-        )
-
-        # Right closure panel: Emerald peak C_new bar chart
-        c_peaks: list[tuple[int, float]] = []
-        for r in range(n_cls):
-            fin = mat_c_new[r][np.isfinite(mat_c_new[r])]
-            c_peaks.append((r, float(np.max(fin)) if fin.size else 0.0))
-        max_cp = max((v for _, v in c_peaks), default=1.0)
-        cp_xlim = max(1.0, max_cp) * 1.32
-        for r, val in c_peaks:
-            ax_cp.barh(r, max(val, 0.0), color="#059669", edgecolor="#047857", linewidth=0.65, height=0.56, zorder=3)
-            ax_cp.text(
-                max(val, 0.0) + 0.025 * cp_xlim,
-                r,
-                f"{val:.2f}",
-                va="center",
-                ha="left",
-                fontsize=7.6,
-                fontweight="bold",
-                color="#047857",
-            )
-        ax_cp.set_xlim(0.0, cp_xlim)
-        ax_cp.set_ylim(n_cls - 0.5, -0.5)
-        ax_cp.set_yticks([])
-        ax_cp.xaxis.grid(True, linestyle=":", linewidth=0.6, alpha=0.45, color="#94a3b8", zorder=0)
-        ax_cp.set_axisbelow(True)
-        ax_cp.spines["top"].set_visible(False)
-        ax_cp.spines["right"].set_visible(False)
-        ax_cp.spines["left"].set_color("#a7f3d0")
-        ax_cp.tick_params(axis="x", labelsize=7.6)
-        ax_cp.set_xlabel("C_new", fontsize=8.4, labelpad=3)
-        ax_cp.set_title("Peak C_new" if lang == "en" else "峰值 C_new", fontsize=8.8, fontweight="bold", color="#047857", pad=5)
+            tick_lbl.set_color("#1e293b")
+    ax.tick_params(axis="x", labelsize=10.4, pad=5)
+    ax.grid(False)
+    ax.set_xlabel("时间 (ns)" if zh else "Time (ns)", fontsize=11.6, labelpad=6, color="#0f172a")
+    ax.set_title(
+        "T2  逐缝界面损失率" if zh else "T2  Interface loss rate by interface",
+        fontsize=13.0, fontweight="bold", loc="left", pad=18, color="#0f172a",
+    )
+    has_na = bool(np.isnan(data).any())
+    if zh:
+        note = "★ 接缝  ·  首帧 = 0%（红：损失 / 蓝：增强）" + ("  ·  灰：无基准" if has_na else "")
     else:
-        ax1.set_xlabel("Time (ns)" if lang == "en" else "时间 (ns)", fontsize=8.8)
-        ax2.set_xlabel("Time (ns)" if lang == "en" else "时间 (ns)", fontsize=8.8)
-
-    fig.suptitle(
-        "T2  Interface lateral separation & contact retention kymograph"
-        if lang == "en"
-        else "T2  界面横向分离与接触保留时空图",
-        x=0.025, y=0.962, ha="left", fontsize=11.4, fontweight="bold", color="#0f172a",
-    )
-    foot_txt = (
-        "Source timestamps  ·  Cyan outline = same-pair separated (Δd_perp & Q_lat)  ·  Vermilion bar = reached separation"
-        if lang == "en"
-        else "横轴使用源时间  ·  青色框 = 同一单体对同时满足横向分离与接触丢失  ·  朱红柱 = 发生分离界面"
-    )
-    fig.text(0.50, 0.015 if has_closure else 0.026, foot_txt, ha="center", va="bottom", fontsize=7.6, color="#475569")
-
+        note = "★ Seam  ·  First frame = 0% (red: loss / blue: gain)" + ("  ·  Grey: N/A" if has_na else "")
+    ax.text(1.0, 1.045, note, ha="right", transform=ax.transAxes, fontsize=9.8, color="#475569")
+    cb = fig.colorbar(mesh, ax=ax, pad=0.024, fraction=0.036, ticks=_t2_ilr_ticks(norm.vmin, norm.vmax))
+    cb.ax.tick_params(labelsize=10.0)
+    cb.set_label("界面损失率 (%)" if zh else "Interface loss rate (%)", fontsize=11.4, labelpad=6)
     return _save_dual(fig, out_base, vector_fmt=vector_fmt)
 
 
+
+
+@_with_plot_style
 def plot_t3_pf_kymograph(
     result,
     out_base: Path,
@@ -2736,7 +2196,6 @@ def plot_t3_pf_kymograph(
 ) -> dict[str, str]:
     """Figure T3: Protofilament x Time Dual Kymograph (Plus-end flaring θ_tip & radial shift ΔR_plus)
     with bidirectional Final θ_tip bar chart and missing/truncated-PF masking."""
-    _configure_style(lang)
     t = np.array([fr.time_ns for fr in result.frame_results], dtype=np.float64)
     n_f = len(t)
 
@@ -2799,14 +2258,10 @@ def plot_t3_pf_kymograph(
                 mat_dr[r, c] = float(r_now) - r_ref
 
     # Explicit 9-column GridSpec harmonized with Figure T2
-    width_ratios = [1.0, 0.022, 0.032, 0.130, 1.0, 0.022, 0.032, 0.115, 0.44]
-    fig = plt.figure(figsize=(11.4, 5.05))
-    gs = fig.add_gridspec(
-        1, 9,
-        width_ratios=width_ratios,
-        left=0.095, right=0.975, top=0.855, bottom=0.165,
-        wspace=0.0, hspace=0.0,
-    )
+    width_ratios = [1.0, 0.022, 0.032, 0.135, 1.0, 0.022, 0.032, 0.120, 0.50]
+    fig = _new_figure(figsize=(12.0, 5.5))
+    gs = fig.add_gridspec(1, 9, width_ratios=width_ratios,
+                          left=0.098, right=0.975, top=0.835, bottom=0.170, wspace=0.0)
     ax1 = fig.add_subplot(gs[0, 0])
     cax1 = fig.add_subplot(gs[0, 2])
     ax2 = fig.add_subplot(gs[0, 4], sharex=ax1)
@@ -2825,7 +2280,7 @@ def plot_t3_pf_kymograph(
     im1 = _time_heatmap(ax1, t, mat_tip, cmap1, TwoSlopeNorm(vmin=-vmax_t, vcenter=0.0, vmax=vmax_t))
     labels = [f"★ PF{pid:02d}" if pid in seam_flank_pfs else f"PF{pid:02d}" for pid in pf_ids]
     ax1.set_yticks(range(n_pf))
-    ax1.set_yticklabels(labels, fontsize=8.1)
+    ax1.set_yticklabels(labels, fontsize=9.8)
     for r, (pid, tick_lbl) in enumerate(zip(pf_ids, ax1.get_yticklabels())):
         if pid in masked_pf_ids:
             tick_lbl.set_fontstyle("italic")
@@ -2835,14 +2290,14 @@ def plot_t3_pf_kymograph(
             tick_lbl.set_color("#8a5a00")
         else:
             tick_lbl.set_color("#1e293b")
-    ax1.set_xlabel("Time (ns)" if lang == "en" else "时间 (ns)", fontsize=8.8)
+    ax1.set_xlabel("Time (ns)" if lang == "en" else "时间 (ns)", fontsize=10.8, labelpad=5)
     ax1.set_title(
-        "Plus-end flaring θ_tip (deg)" if lang == "en" else "正端外翻角 θ_tip (°)",
-        fontsize=9.6, fontweight="bold", pad=8, color="#1e293b",
+        "Plus-end flaring $\\theta_{\\mathrm{tip}}$ (°)" if lang == "en" else "正端外翻角 $\\theta_{\\mathrm{tip}}$ (°)",
+        fontsize=11.2, fontweight="bold", pad=9, color="#0f172a",
     )
     cb1 = fig.colorbar(im1, cax=cax1, extend="both")
     cb1.set_ticks([-vmax_t, -0.5 * vmax_t, 0.0, 0.5 * vmax_t, vmax_t])
-    cb1.ax.tick_params(labelsize=7.6)
+    cb1.ax.tick_params(labelsize=9.2)
 
     # Panel 2 (Middle): Plus-end radial shift ΔR_plus(t) (nm)
     finite_dr = np.abs(mat_dr[np.isfinite(mat_dr)])
@@ -2856,14 +2311,14 @@ def plot_t3_pf_kymograph(
     im2 = _time_heatmap(ax2, t, mat_dr, cmap2, TwoSlopeNorm(vmin=-vmax_r, vcenter=0.0, vmax=vmax_r))
     ax2.set_yticks(range(n_pf))
     ax2.set_yticklabels([])
-    ax2.set_xlabel("Time (ns)" if lang == "en" else "时间 (ns)", fontsize=8.8)
+    ax2.set_xlabel("Time (ns)" if lang == "en" else "时间 (ns)", fontsize=10.8, labelpad=5)
     ax2.set_title(
-        "Plus-end radial shift ΔR_plus (nm)" if lang == "en" else "正端径向位移 ΔR_plus (nm)",
-        fontsize=9.6, fontweight="bold", pad=8, color="#1e293b",
+        "Radial shift $\\Delta R_{+}$ (nm)" if lang == "en" else "正端径向位移 $\\Delta R_{+}$ (nm)",
+        fontsize=11.2, fontweight="bold", pad=9, color="#0f172a",
     )
     cb2 = fig.colorbar(im2, cax=cax2, extend="both")
     cb2.set_ticks([-vmax_r, -0.5 * vmax_r, 0.0, 0.5 * vmax_r, vmax_r])
-    cb2.ax.tick_params(labelsize=7.6)
+    cb2.ax.tick_params(labelsize=9.2)
 
     # Subtle row separator gridlines + hatched masking for missing / +end-truncated PFs
     edges = _time_cell_edges(t)
@@ -2871,7 +2326,7 @@ def plot_t3_pf_kymograph(
     for ax_m in (ax1, ax2):
         for y_sep in range(n_pf - 1):
             ax_m.axhline(y_sep + 0.5, color="#ffffff", lw=0.45, alpha=0.25, zorder=3)
-        ax_m.tick_params(axis="x", labelsize=8.0)
+        ax_m.tick_params(axis="x", labelsize=9.8, pad=4)
         for r, pid in enumerate(pf_ids):
             if pid not in masked_pf_ids:
                 continue
@@ -2897,10 +2352,10 @@ def plot_t3_pf_kymograph(
                 mask_lbl,
                 ha="center",
                 va="center",
-                fontsize=7.6,
+                fontsize=8.6,
                 fontstyle="italic",
-                color="#64748b",
-                bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.84, "pad": 1.2},
+                color="#475569",
+                bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.88, "pad": 1.3},
                 zorder=5,
             )
 
@@ -2910,12 +2365,12 @@ def plot_t3_pf_kymograph(
     min_v = min(0.0, float(np.min(fin_f))) if fin_f.size else 0.0
     max_v = max(0.0, float(np.max(fin_f))) if fin_f.size else 15.0
     span = max(15.0, max_v - min_v)
-    pad_left = max(5.5, 0.38 * span) if min_v < 0.0 else max(4.5, 0.22 * span)
-    pad_right = max(6.5, 0.38 * span)
+    pad_left = max(6.5, 0.46 * span) if min_v < 0.0 else max(4.5, 0.22 * span)
+    pad_right = max(8.5, 0.46 * span)
     xlim_lo, xlim_hi = min_v - pad_left, max_v + pad_right
-    txt_offset = 0.028 * (xlim_hi - xlim_lo)
+    txt_offset = 0.030 * (xlim_hi - xlim_lo)
 
-    ax3.axvline(0.0, color="#334155", linewidth=0.85, zorder=2)
+    ax3.axvline(0.0, color="#334155", linewidth=0.9, zorder=2)
     for r, val in enumerate(final_vals):
         if np.isfinite(val):
             val_disp = 0.0 if abs(val) < 0.05 else float(val)
@@ -2923,24 +2378,24 @@ def plot_t3_pf_kymograph(
             if val >= 0.0:
                 txt_color = "#9a3412" if val >= 10.0 else "#334155"
                 txt_weight = "bold" if val >= 10.0 else "normal"
-                ax3.barh(r, val, color="#d95319", edgecolor="#9a3412", linewidth=0.55, height=0.62, zorder=3)
+                ax3.barh(r, val, color="#d95319", edgecolor="#9a3412", linewidth=0.55, height=0.64, zorder=3)
                 ax3.text(
                     val + txt_offset, r, lbl_str,
-                    va="center", ha="left", fontsize=7.3, fontweight=txt_weight, color=txt_color,
+                    va="center", ha="left", fontsize=9.0, fontweight=txt_weight, color=txt_color,
                 )
             else:
                 txt_color = "#1e40af" if val <= -5.0 else "#334155"
                 txt_weight = "bold" if val <= -5.0 else "normal"
-                ax3.barh(r, val, color="#2563eb", edgecolor="#1e40af", linewidth=0.55, height=0.62, zorder=3)
+                ax3.barh(r, val, color="#2563eb", edgecolor="#1e40af", linewidth=0.55, height=0.64, zorder=3)
                 ax3.text(
                     val - txt_offset, r, lbl_str,
-                    va="center", ha="right", fontsize=7.3, fontweight=txt_weight, color=txt_color,
+                    va="center", ha="right", fontsize=9.0, fontweight=txt_weight, color=txt_color,
                 )
         else:
             ax3.text(
                 0.0, r, "N/A",
-                va="center", ha="center", fontsize=7.2, fontstyle="italic", color="#64748b",
-                bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.90, "pad": 1.0},
+                va="center", ha="center", fontsize=8.6, fontstyle="italic", color="#64748b",
+                bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.92, "pad": 1.0},
                 zorder=4,
             )
 
@@ -2948,293 +2403,32 @@ def plot_t3_pf_kymograph(
     ax3.set_ylim(max(n_pf, 1) - 0.5, -0.5)
     ax3.set_yticks([])
     ax3.xaxis.set_major_locator(MaxNLocator(nbins=4))
-    ax3.xaxis.grid(True, linestyle=":", linewidth=0.6, alpha=0.45, color="#94a3b8", zorder=0)
+    ax3.xaxis.grid(True, linestyle=":", linewidth=0.65, alpha=0.45, color="#94a3b8", zorder=0)
     ax3.set_axisbelow(True)
     ax3.spines["top"].set_visible(False)
     ax3.spines["right"].set_visible(False)
     ax3.spines["left"].set_visible(False)
-    ax3.tick_params(axis="x", labelsize=7.6)
-    ax3.set_xlabel("deg" if lang == "en" else "度 (°)", fontsize=8.4)
+    ax3.tick_params(axis="x", labelsize=9.6, pad=4)
+    ax3.set_xlabel("deg" if lang == "en" else "度 (°)", fontsize=10.6, labelpad=5)
     ax3.set_title(
-        "Final θ_tip (deg)" if lang == "en" else "末态 θ_tip (°)",
-        fontsize=9.6, fontweight="bold", pad=8, color="#1e293b",
+        "Final $\\theta_{\\mathrm{tip}}$ (°)" if lang == "en" else "末态 $\\theta_{\\mathrm{tip}}$ (°)",
+        fontsize=11.2, fontweight="bold", pad=9, color="#0f172a",
     )
 
     fig.suptitle(
-        "T3  Protofilament plus-end flaring & radial shift kymograph"
+        "T3  Protofilament plus-end flaring & radial shift"
         if lang == "en"
-        else "T3  原丝正端外翻与径向位移时空图",
-        x=0.025, y=0.962, ha="left", fontsize=11.4, fontweight="bold", color="#0f172a",
+        else "T3  原丝正端外翻角与径向位移",
+        x=0.025, y=0.962, ha="left", fontsize=13.2, fontweight="bold", color="#0f172a",
     )
     foot_txt = (
-        "Source timestamps  ·  ★ Seam flanks  ·  Red = outward flaring / expansion  ·  Blue = inward bending / collapse"
+        "★ Seam flanks  ·  Red: outward flaring / expansion  ·  Blue: inward bending / collapse"
         if lang == "en"
-        else "横轴使用源时间  ·  ★ 微管接缝两侧原丝  ·  红 = 向外外翻/扩张  ·  蓝 = 向内弯折/塌陷"
+        else "★ 接缝两侧原丝  ·  红：向外外翻/扩张  ·  蓝：向内弯折/塌陷"
     )
-    fig.text(0.50, 0.026, foot_txt, ha="center", va="bottom", fontsize=7.6, color="#475569")
+    fig.text(0.50, 0.026, foot_txt, ha="center", va="bottom", fontsize=9.4, color="#475569")
 
     return _save_dual(fig, out_base, vector_fmt=vector_fmt)
-
-
-def _window_stats(times, values, start, end):
-    if start > end:
-        return np.nan, np.nan
-    values = np.asarray(values, dtype=float)
-    finite = np.isfinite(values)
-    if start == end:
-        exact = np.flatnonzero((times == start) & finite)
-        if len(exact):
-            return float(values[exact[0]]), 0.0
-        return np.nan, np.nan
-    left, right = np.maximum(times[:-1], start), np.minimum(times[1:], end)
-    valid = (right > left) & finite[:-1] & finite[1:]
-    width = right[valid] - left[valid]
-    if not len(width) or not np.isclose(width.sum(), end - start, rtol=1e-9, atol=1e-12):
-        return np.nan, np.nan
-    t0, t1 = times[:-1][valid], times[1:][valid]
-    y0 = values[:-1][valid]
-    slope = (values[1:][valid] - y0) / (t1 - t0)
-    a = y0 + slope * (left[valid] - t0)
-    b = y0 + slope * (right[valid] - t0)
-    mean = float(np.dot(width, (a + b) / 2) / width.sum())
-    second = float(np.dot(width, (a * a + a * b + b * b) / 3) / width.sum())
-    return mean, np.sqrt(max(0.0, second - mean * mean))
-
-
-def plot_c1_multi_run_comparison(
-    runs: Sequence[tuple[str, object]],
-    out_base: Path,
-    *,
-    lang: Literal["en", "zh"] = "en",
-    vector_fmt: Literal["pdf", "svg"] = "pdf",
-    time_window_ns: Optional[tuple[float, float]] = None,
-) -> dict[str, str]:
-    """Figure C1: 2x2 Multi-Run Structural Comparison focused on e_max and θ_tip max
-    with ice-blue common window shading and aligned time-weighted mean ± within-run SD bars."""
-    if not runs:
-        raise ValueError("C1 requires at least one run.")
-    _configure_style(lang)
-    fig = plt.figure(figsize=(9.2, 6.4))
-    gs = fig.add_gridspec(
-        2, 2,
-        height_ratios=[1.15, 1.0],
-        left=0.095, right=0.965, top=0.815, bottom=0.145,
-        wspace=0.28, hspace=0.40,
-    )
-    ax_e_ts = fig.add_subplot(gs[0, 0])
-    ax_t_ts = fig.add_subplot(gs[0, 1])
-    ax_e_bar = fig.add_subplot(gs[1, 0])
-    ax_t_bar = fig.add_subplot(gs[1, 1])
-
-    labels = [lbl for lbl, _ in runs]
-    times = [np.array([fr.time_ns for fr in result.frame_results], dtype=np.float64) for _, result in runs]
-
-    if time_window_ns is None:
-        timed = [t for t in times if len(t) > 1] or times
-        lower, end = max(float(t[0]) for t in timed), min(float(t[-1]) for t in timed)
-        start = end - 0.2 * (end - lower) if lower <= end else lower
-    else:
-        start, end = float(time_window_ns[0]), float(time_window_ns[1])
-        if not np.isfinite([start, end]).all() or start > end:
-            raise ValueError("C1 comparison window must contain finite times in increasing order.")
-
-    metric_specs = [
-        {
-            "key": "e_memet_max",
-            "ts_ax": ax_e_ts,
-            "bar_ax": ax_e_bar,
-            "ts_title": "Cross-sectional flattening e_max(t)" if lang == "en" else "最大截面压扁率 e_max(t)",
-            "ts_ylabel": "e_max (PTF)" if lang == "en" else "e_max",
-            "bar_title": "Window mean e_max" if lang == "en" else "对比窗均值 e_max",
-            "bar_ylabel": "e_max",
-            "fmt": lambda m, s: f"{m:.3f} ± {s:.3f}",
-            "min_top": 0.25,
-            "force_zero_bottom": True,
-        },
-        {
-            "key": "theta_tip_max_deg",
-            "ts_ax": ax_t_ts,
-            "bar_ax": ax_t_bar,
-            "ts_title": "Plus-end outward flaring θ_tip max(t)" if lang == "en" else "最大正端外翻角 θ_tip max(t)",
-            "ts_ylabel": "θ_tip max (deg)" if lang == "en" else "θ_tip max (°)",
-            "bar_title": "Window mean θ_tip max (°)" if lang == "en" else "对比窗均值 θ_tip max (°)",
-            "bar_ylabel": "θ_tip max (°)",
-            "fmt": lambda m, s: f"{m:.1f} ± {s:.1f}",
-            "min_top": 15.0,
-            "force_zero_bottom": False,
-        },
-    ]
-
-    leg_handles: list[Line2D] = []
-    window_stats_by_key: dict[str, list[tuple[float, float]]] = {sp["key"]: [] for sp in metric_specs}
-    all_ts_vals: dict[str, list[float]] = {sp["key"]: [] for sp in metric_specs}
-
-    for idx, ((label, res), t) in enumerate(zip(runs, times)):
-        col = OKABE_ITO[idx % len(OKABE_ITO)]
-        ls = "-" if idx < len(OKABE_ITO) else "--"
-        w = _smoothing_window(t, 30)
-        leg_handles.append(Line2D([0], [0], color=col, ls=ls, lw=2.2, label=label))
-        for sp in metric_specs:
-            key = sp["key"]
-            ts_ax = sp["ts_ax"]
-            y = np.asarray(
-                [fr.summary_card.get(key, np.nan) if fr.summary_card.get(key) is not None else np.nan for fr in res.frame_results],
-                dtype=np.float64,
-            )
-            fin_y = y[np.isfinite(y)]
-            if fin_y.size:
-                all_ts_vals[key].extend(fin_y.tolist())
-            if len(t) > 1:
-                ts_ax.plot(t, y, color=col, ls=ls, lw=0.75, alpha=0.20, zorder=2)
-                ts_ax.plot(t, _moving_average(y, w), color=col, ls=ls, lw=1.8, zorder=3)
-            else:
-                ts_ax.plot(t, y, color=col, ls=ls, lw=1.8, marker="o", ms=4.5, zorder=3)
-            window_stats_by_key[key].append(_window_stats(t, y, start, end))
-
-    # Style top-row time-series panels with ice-blue window band + badge
-    win_badge = "Window" if lang == "en" else "对比窗"
-    for sp in metric_specs:
-        ax = sp["ts_ax"]
-        vals = np.asarray(all_ts_vals[sp["key"]], dtype=np.float64)
-        if vals.size:
-            y_max_raw = float(np.max(vals))
-            y_min_raw = float(np.min(vals))
-            if sp["force_zero_bottom"]:
-                y_lo = 0.0
-                y_hi = max(sp["min_top"], 1.24 * y_max_raw)
-            else:
-                base_lo = min(0.0, y_min_raw)
-                span_y = max(10.0, y_max_raw - base_lo)
-                y_lo = base_lo - (0.08 * span_y if y_min_raw < 0.0 else 0.04 * span_y)
-                y_hi = max(sp["min_top"], y_max_raw + 0.24 * span_y)
-            ax.set_ylim(y_lo, y_hi)
-        else:
-            ax.set_ylim(0.0, sp["min_top"])
-
-        if start < end:
-            ax.axvspan(start, end, facecolor="#e0f2fe", alpha=0.65, edgecolor="none", zorder=0)
-            ax.axvline(start, color="#0284c7", ls="--", lw=0.85, alpha=0.65, zorder=1)
-            ax.text(
-                0.5 * (start + end),
-                0.965,
-                win_badge,
-                transform=ax.get_xaxis_transform(),
-                ha="center",
-                va="top",
-                fontsize=7.4,
-                fontweight="bold",
-                color="#0369a1",
-                bbox={"facecolor": "#f0f9ff", "edgecolor": "none", "alpha": 0.78, "pad": 1.2},
-                zorder=5,
-            )
-        ax.yaxis.grid(True, linestyle=":", linewidth=0.65, color="#cbd5e1", alpha=0.65, zorder=0)
-        ax.set_axisbelow(True)
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-        ax.tick_params(labelsize=8.0)
-        ax.set_xlabel("Time (ns)" if lang == "en" else "时间 (ns)", fontsize=8.8)
-        ax.set_ylabel(sp["ts_ylabel"], fontsize=9.0, color="#1e293b")
-        ax.set_title(sp["ts_title"], fontsize=9.6, fontweight="bold", pad=8, color="#1e293b")
-
-    # Style bottom-row aligned window-summary bar charts with explicit mean ± SD labels
-    bar_w = min(0.52, 0.72 / max(1.0, len(runs) / 2.0))
-    use_rot = (len(runs) > 3) or any(len(lbl) > 18 for lbl in labels)
-    for sp in metric_specs:
-        ax = sp["bar_ax"]
-        stats_list = window_stats_by_key[sp["key"]]
-        hi_vals = [m + (s if np.isfinite(s) and s > 0 else 0.0) for m, s in stats_list if np.isfinite(m)]
-        lo_vals = [m - (s if np.isfinite(s) and s > 0 else 0.0) for m, s in stats_list if np.isfinite(m)]
-        if hi_vals:
-            y_lo = 0.0 if sp["force_zero_bottom"] else min(0.0, min(lo_vals) * 1.18)
-            y_hi_raw = max(max(hi_vals), 0.05 if sp["force_zero_bottom"] else 5.0)
-            y_hi = y_lo + (y_hi_raw - y_lo) * 1.26
-        else:
-            y_lo, y_hi = 0.0, sp["min_top"]
-        ax.set_ylim(y_lo, y_hi)
-        y_span = max(y_hi - y_lo, 1e-6)
-
-        for i, (mean, sd) in enumerate(stats_list):
-            if not np.isfinite(mean):
-                ax.text(
-                    i, 0.06, "N/A",
-                    transform=ax.get_xaxis_transform(),
-                    ha="center", va="bottom",
-                    fontsize=8.0, fontstyle="italic", color="#64748b",
-                )
-                continue
-            sd_safe = float(sd) if (sd is not None and np.isfinite(sd) and sd > 0.0) else 0.0
-            col = OKABE_ITO[i % len(OKABE_ITO)]
-            ax.bar(
-                i, mean,
-                yerr=sd_safe if sd_safe > 0.0 else None,
-                color=col, alpha=0.90, edgecolor="#1e293b", linewidth=0.6,
-                width=bar_w,
-                error_kw={"ecolor": "#1e293b", "elinewidth": 1.1, "capsize": 3.5, "capthick": 1.1},
-                zorder=3,
-            )
-            lbl_val = sp["fmt"](mean, sd_safe)
-            if mean >= 0.0:
-                ax.text(
-                    i, mean + sd_safe + 0.030 * y_span, lbl_val,
-                    ha="center", va="bottom",
-                    fontsize=8.0, fontweight="bold", color="#1e293b",
-                    zorder=5,
-                )
-            else:
-                ax.text(
-                    i, mean - sd_safe - 0.030 * y_span, lbl_val,
-                    ha="center", va="top",
-                    fontsize=8.0, fontweight="bold", color="#1e293b",
-                    zorder=5,
-                )
-
-        ax.set_xlim(-0.55, len(runs) - 0.45)
-        ax.yaxis.set_major_locator(MaxNLocator(5))
-        ax.yaxis.grid(True, linestyle=":", linewidth=0.65, color="#cbd5e1", alpha=0.65, zorder=0)
-        ax.set_axisbelow(True)
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-        ax.tick_params(axis="y", labelsize=8.0)
-        ax.set_xticks(
-            np.arange(len(runs)),
-            labels,
-            rotation=20 if use_rot else 0,
-            ha="right" if use_rot else "center",
-            fontsize=8.2,
-        )
-        ax.set_ylabel(sp["bar_ylabel"], fontsize=9.0, color="#1e293b")
-        ax.set_title(sp["bar_title"], fontsize=9.6, fontweight="bold", pad=8, color="#1e293b")
-
-    fig.suptitle(
-        "C1  Multi-run structural comparison" if lang == "en" else "C1  多轨迹结构特征对比",
-        x=0.025, y=0.962, ha="left", fontsize=11.4, fontweight="bold", color="#0f172a",
-    )
-    fig.legend(
-        handles=leg_handles,
-        loc="upper center",
-        bbox_to_anchor=(0.53, 0.915),
-        frameon=False,
-        ncol=min(4, len(runs)),
-        fontsize=8.6,
-        handlelength=2.2,
-        columnspacing=1.5,
-    )
-
-    if lang == "en":
-        note = (
-            f"Common window: {start:.3g}–{end:.3g} ns  ·  Bars & error bars = time-weighted mean ± within-run temporal SD (single-run fluctuation)"
-            if start <= end
-            else "No common time window"
-        )
-    else:
-        note = (
-            f"共同对比窗: {start:.3g}–{end:.3g} ns  ·  柱高与误差棒 = 窗内时间加权均值 ± 轨迹内时间波动标准差"
-            if start <= end
-            else "无共同时间窗"
-        )
-    fig.text(0.50, 0.022, note, ha="center", va="bottom", fontsize=7.8, color="#475569")
-    return _save_dual(fig, out_base, vector_fmt=vector_fmt)
-
 
 
 def generate_all_plots(

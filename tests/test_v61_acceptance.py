@@ -328,6 +328,26 @@ def test_end_to_end_user_ref_plots_and_chimerax(tmp_path: Path):
     assert Path(res.output_files["fig_S2_axial_heatmap_pdf"]).exists()
     cxc = Path(res.output_files["chimerax_cxc"]).read_text(encoding="utf-8")
     frame = res.frame_results[0]
+    import csv
+    from mtgeom.chimerax_export import export_chimerax_overlay
+
+    for output, columns in {
+        "per_pf_csv": {"theta_tip_tan_deg", "theta_tip_chord_deg", "s_phi_plus_end_nm", "delta_s_phi_plus_nm", "kappa_mean_nm_inv", "kappa_max_nm_inv", "curve_fit_rmse_nm", "curve_edf", "curve_cutoff_nm", "curve_kink_warning"},
+        "per_interface_csv": {"alpha_ij_plus_deg", "alpha_ij_max_deg"},
+        "timeseries_csv": {"centerline_fallback_reason"},
+    }.items():
+        with open(res.output_files[output], newline="", encoding="utf-8") as fh:
+            assert columns <= set(next(csv.reader(fh)))
+
+    frame.centerline_points_nm = [[0, 0, 0], [0, 0, 1], [1, 0, 2]]
+    frame.pf_metrics[0]["curve_segments_nm"] = [[[0, 0, 0], [1, 0, 1], [1, 1, 2]]]
+    overlay = export_chimerax_overlay(res, tmp_path / "curve_overlay")
+    pf_bild = Path(overlay["chimerax_pf_lines_bild"]).read_text()
+    axis_bild = Path(overlay["chimerax_axis_bild"]).read_text()
+    assert ".sphere 10.000 0.000 10.000 2.2" in pf_bild
+    assert ".cylinder 0.000 0.000 0.000 10.000 0.000 10.000 2.2" in pf_bild
+    assert ".cylinder 0.000 0.000 10.000 10.000 0.000 20.000 3.5" in axis_bild
+    assert ".cone 10.000 0.000 20.000 27.678 0.000 37.678 6.5" in axis_bild
     labels = list(protofilament_labels(frame, res.topology))
     assert {pf_id for pf_id, *_ in labels} == set(range(1, 14))
     seam = next(

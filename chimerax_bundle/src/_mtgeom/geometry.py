@@ -11,6 +11,7 @@ from typing import Literal, Optional, Sequence
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
+from .curves import ProtofilamentCurve, calibrate_lattice_zigzag, dezigzag_segment, intersect_curve_with_plane
 
 from .baselines import ContactCalibrationProfile, UserReferenceBaseline
 from .io_readers import StructureTopology
@@ -238,14 +239,33 @@ class PairNativeContacts:
 
 
 @dataclass
+class LateralReferenceContacts:
+    midpoints_nm: np.ndarray
+    weights: np.ndarray
+    weight_sum: float
+    n_within_cutoff: int
+
+
+@dataclass
 class NativeContactBank:
-    """Precomputed native contact indices for all lateral and longitudinal inter-dimer pairs."""
+    """Reference core lateral contact densities and native longitudinal contact indices."""
 
     profile: ContactCalibrationProfile
-    lateral_contacts: dict[tuple[str, int], PairNativeContacts]  # (interface_id, axial_rank) -> contacts
+    lateral_contacts: dict[tuple[str, int], LateralReferenceContacts]
+    lateral_core_indices: list[np.ndarray]
     longitudinal_contacts: dict[tuple[int, int], PairNativeContacts]  # (mon_minus, mon_plus) -> contacts
     monomer_atom_indices: Optional[list[np.ndarray]] = None
     mean_native_pair_contacts: float = float("nan")
+
+
+def _scan_lateral_contacts(
+    tree_a: cKDTree, tree_b: cKDTree, cutoff: float,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    pairs = tree_a.sparse_distance_matrix(tree_b, cutoff + 0.35, output_type="ndarray")
+    distances = pairs["v"]
+    weights = 1.0 / (1.0 + np.exp(25.0 * (distances - cutoff)))
+    midpoints = 0.5 * (tree_a.data[pairs["i"]] + tree_b.data[pairs["j"]])
+    return midpoints, weights, int(np.count_nonzero(distances <= cutoff))
 
 
 def build_native_contact_bank(
@@ -254,7 +274,7 @@ def build_native_contact_bank(
     profile: ContactCalibrationProfile,
     ref_coords_nm: Optional[np.ndarray] = None,
 ) -> NativeContactBank:
-    """Extract reference native contacts (<= profile.native_contact_cutoff) via cKDTree."""
+    """Build smooth lateral reference densities and native longitudinal pairs via cKDTree."""
     xyz = structure.coords_nm if ref_coords_nm is None else ref_coords_nm
     cutoff = float(profile.native_contact_cutoff)
 
@@ -288,23 +308,37 @@ def build_native_contact_bank(
             r0_nm=np.array(r0_list, dtype=np.float64),
         )
 
-    lat_bank: dict[tuple[str, int], PairNativeContacts] = {}
+    core_indices = [
+        m.atom_indices[m.selected_mask] if np.any(m.selected_mask) else m.atom_indices
+        for m in structure.monomers
+    ]
+    core_trees = [cKDTree(xyz[idx]) for idx in core_indices]
+    lat_bank: dict[tuple[str, int], LateralReferenceContacts] = {}
+    lat_counts: list[int] = []
     for ifc in topology.interfaces:
         if ifc.kind != "native_interface":
             continue
         for p in ifc.pairs:
-            lat_bank[(ifc.interface_id, p.axial_rank)] = _pair_contacts(p.monomer_i, p.monomer_j)
+            i, j = p.monomer_i, p.monomer_j
+            midpoints, weights, n_core = _scan_lateral_contacts(core_trees[i], core_trees[j], cutoff)
+            lat_bank[(ifc.interface_id, p.axial_rank)] = LateralReferenceContacts(
+                midpoints, weights, float(weights.sum()), n_core,
+            )
+            # The separate neo-contact density metric uses full-backbone counts.
+            n_full = mon_trees[i].count_neighbors(mon_trees[j], cutoff)
+            if n_full > 0:
+                lat_counts.append(n_full)
 
     long_bank: dict[tuple[int, int], PairNativeContacts] = {}
     for lp in topology.longitudinal_pairs:
         long_bank[(lp.monomer_minus, lp.monomer_plus)] = _pair_contacts(lp.monomer_minus, lp.monomer_plus)
 
-    lat_counts = [len(c.r0_nm) for c in lat_bank.values() if len(c.r0_nm) > 0]
     mean_lat_c = float(np.mean(lat_counts)) if lat_counts else float("nan")
 
     return NativeContactBank(
         profile=profile,
         lateral_contacts=lat_bank,
+        lateral_core_indices=core_indices,
         longitudinal_contacts=long_bank,
         monomer_atom_indices=mon_bb,
         mean_native_pair_contacts=mean_lat_c,
@@ -379,6 +413,7 @@ def _build_interface_axial_profiles(
     contact_z_q_by_rank: dict[int, tuple[np.ndarray, np.ndarray]],
     ref_monomer_rise_nm: float,
     *,
+    ref_contact_z_q_by_rank: dict[int, tuple[np.ndarray, np.ndarray]],
     dz_grid_nm: float = 0.35,
     sigma_factor: float = 0.45,
 ) -> tuple[list[dict], list[dict]]:
@@ -435,23 +470,21 @@ def _build_interface_axial_profiles(
                 }
             )
 
-        # Smooth bead-level Gaussian-kernel Q_lat(z) along this contiguous run
-        cz_list: list[np.ndarray] = []
-        cq_list: list[np.ndarray] = []
-        for r in run:
-            rk = int(r["axial_rank"])
-            if rk in contact_z_q_by_rank:
-                cz, cq = contact_z_q_by_rank[rk]
-                if len(cz) > 0:
-                    cz_list.append(cz)
-                    cq_list.append(cq)
-        if cz_list:
-            z_all_c = np.concatenate(cz_list)
-            q_all_c = np.concatenate(cq_list)
-            diff = (z_grid[:, None] - z_all_c[None, :]) / sigma_z
-            weights = np.exp(-0.5 * diff * diff)
-            w_sum = np.sum(weights, axis=1)
-            q_grid = np.where(w_sum > 1e-12, (weights @ q_all_c) / np.maximum(w_sum, 1e-12), np.nan)
+        # Normalize the smooth contact density by the reference on this same run.
+        ranks = [int(r["axial_rank"]) for r in run]
+        ref_samples = [ref_contact_z_q_by_rank[rk] for rk in ranks if rk in ref_contact_z_q_by_rank]
+        if ref_samples:
+            samples = [contact_z_q_by_rank[rk] for rk in ranks if rk in contact_z_q_by_rank]
+
+            def density(contact_samples: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
+                rho = np.zeros_like(z_grid)
+                for contact_z, contact_weights in contact_samples:
+                    diff = (z_grid[:, None] - contact_z[None, :]) / sigma_z
+                    rho += np.sum(np.exp(-0.5 * diff * diff) * contact_weights, axis=1)
+                return rho
+
+            rho_ref = density(ref_samples)
+            q_grid = np.divide(density(samples), rho_ref, out=np.full_like(rho_ref, np.nan), where=rho_ref > 0)
             q_grid = np.clip(q_grid, 0.0, 1.0)
             q_segments.append(
                 {
@@ -459,7 +492,7 @@ def _build_interface_axial_profiles(
                     "q": [round(float(v), 5) for v in q_grid],
                     "z_lo_nm": round(z_lo, 4),
                     "z_hi_nm": round(z_hi, 4),
-                    "n_contacts": int(len(z_all_c)),
+                    "n_contacts": sum(len(z) for z, _ in samples),
                     "n_pairs": len(run),
                     "sigma_z_nm": round(sigma_z, 4),
                 }
@@ -618,10 +651,6 @@ def _evaluate_cross_gap_closure(
     if contact_bank is not None:
         if np.isfinite(contact_bank.mean_native_pair_contacts) and contact_bank.mean_native_pair_contacts > 0:
             mean_native_c = float(contact_bank.mean_native_pair_contacts)
-        else:
-            lat_cnts = [len(c.r0_nm) for c in contact_bank.lateral_contacts.values() if len(c.r0_nm) > 0]
-            if lat_cnts:
-                mean_native_c = float(np.mean(lat_cnts))
     else:
         # Static self-only fallback: measure mean lateral contacts across intact native pairs in current frame
         self_counts: list[int] = []
@@ -935,9 +964,95 @@ def decompose_opposite_pf_curvature(
     }
 
 
-def _slice_intersections(centroids_nm, topology, center, normal):
+class _StraightFrame:
+    def __init__(self, origin, tangent, n, b):
+        self.origin, self.tangent, self.n, self.b = origin, tangent, n, b
+
+    def at_point(self, point):
+        c = self.origin + np.dot(point - self.origin, self.tangent) * self.tangent
+        return c, self.tangent, self.n, self.b
+
+
+class _PolynomialFrame:
+    """Polynomial on its fitted interval, with linear tangent extension."""
+    def __init__(self, s, coeffs, mean, tangents, normals):
+        self.s, self.coeffs, self.mean = s, coeffs, mean
+        self.tangents, self.normals = tangents, normals
+
+    def _center(self, s):
+        return np.array([np.polyval(c, s - self.mean) for c in self.coeffs])
+
+    def at_point(self, point):
+        from scipy.optimize import minimize_scalar
+        result = minimize_scalar(lambda s: np.sum((self._center(s) - point) ** 2), bounds=(self.s[0], self.s[-1]), method='bounded')
+        s = float(result.x)
+        c = self._center(s)
+        d = np.array([np.polyval(np.polyder(p), s - self.mean) for p in self.coeffs])
+        t = d / np.linalg.norm(d)
+        if s - self.s[0] < 1e-4 or self.s[-1] - s < 1e-4:
+            endpoint = 0 if s - self.s[0] < 1e-4 else -1
+            c = self._center(self.s[endpoint])
+            t = self.tangents[endpoint]
+            delta = float(np.dot(point - c, t))
+            if (endpoint == 0 and delta < 0) or (endpoint == -1 and delta > 0):
+                c = c + delta * t
+            else:
+                c = self._center(s)
+        idx = int(np.argmin(abs(self.s - s)))
+        n = _rodrigues_transport(self.tangents[idx], t, self.normals[idx])
+        n -= np.dot(n, t) * t
+        n /= np.linalg.norm(n)
+        return c, t, n, np.cross(t, n)
+
+
+def _largest_intact_arc(points, interfaces, z, topology, rise):
+    if not points:
+        return set()
+    if interfaces is None:
+        return set(points)
+    adjacency = {pid: set() for pid in points}
+    for interface in interfaces:
+        a, b = interface['pf_i'], interface['pf_j']
+        if a not in points or b not in points or interface['kind'] != 'native_interface':
+            continue
+        separated = [p for p in interface['pairs'] if p['state'] == 'separated']
+        if any(abs(p['axial_position_nm'] - z) <= rise for p in separated) or (separated and len(separated) == len(interface['pairs'])):
+            continue
+        adjacency[a].add(b)
+        adjacency[b].add(a)
+    components = []
+    remaining = set(points)
+    while remaining:
+        stack = [next(iter(remaining))]
+        component = set()
+        while stack:
+            p = stack.pop()
+            if p in component:
+                continue
+            component.add(p)
+            stack.extend(adjacency[p] - component)
+        remaining -= component
+        components.append(component)
+    return max(components, key=len)
+
+
+def _intact_coverage(ids, topology, interfaces=None, z=0.0, rise=4.1):
+    count = max(1, topology.integrity_report.estimated_lattice_pf_count)
+    if len(ids) == count:
+        broken = any(i['kind'] != 'native_interface' or any(p['state'] == 'separated' and abs(p['axial_position_nm'] - z) <= rise for p in i['pairs']) for i in (interfaces or []))
+        return 360.0 if not broken else (count - 1) * 360.0 / count
+    return max(0.0, (len(ids) - 1) * 360.0 / count)
+
+
+def _slice_intersections(centroids_nm, topology, center, normal, curves=None):
     points = {}
     for pf in topology.protofilaments:
+        if curves is not None and pf.pf_id in curves:
+            hits = [intersect_curve_with_plane(c, center, normal) for _, c in curves[pf.pf_id]]
+            hits = [p for p in hits if p is not None]
+            if hits:
+                points[pf.pf_id] = min(hits, key=lambda p: np.linalg.norm(p - center))
+            continue
         for segment in pf.contiguous_segments:
             if len(segment) < 2:
                 continue
@@ -959,6 +1074,9 @@ def _compute_cross_sections(
     *,
     slice_mode: Literal["local_ptf", "global_z"] = "local_ptf",
     slice_step_nm: float = 4.1,
+    curves=None,
+    interfaces=None,
+    centerline_out=None,
 ) -> tuple[list[dict], list[str]]:
     """Compute cross-sectional flattening e_Memet & aspect ratio eta.
 
@@ -1000,16 +1118,22 @@ def _compute_cross_sections(
         margin = min(0.3, 0.1 * max(0.0, z_hi - z_lo))
         z_lo, z_hi = z_lo + margin, z_hi - margin
 
-    n_stations = max(3, int(round((z_hi - z_lo) / slice_step_nm)) + 1)
+    n_stations = max(5 if z_ov_hi - z_ov_lo >= 4 else 3, int(round((z_hi - z_lo) / slice_step_nm)) + 1)
     z_stations = np.linspace(z_lo, z_hi, n_stations)
 
     # First collect preliminary centers at each z station on global planes
     raw_centers_3d: list[np.ndarray] = []
     raw_z_valid: list[float] = []
+    coverages = []
     for zq in z_stations:
         plane_o = origin + zq * axis_unit
-        inter_pts = _slice_intersections(centroids_nm, topology, plane_o, axis_unit)
-        if len(inter_pts) < 4:
+        inter_pts = _slice_intersections(centroids_nm, topology, plane_o, axis_unit, curves)
+        intact = _largest_intact_arc(inter_pts, interfaces, zq, topology, slice_step_nm)
+        if intact:
+            inter_pts = {pid: inter_pts[pid] for pid in intact}
+        coverages.append(_intact_coverage(intact, topology, interfaces, zq, slice_step_nm))
+        if (len(inter_pts) < max(6, int(0.6 * topology.integrity_report.estimated_lattice_pf_count))
+                or coverages[-1] < 220.0):
             continue
         arr = np.asarray(list(inter_pts.values()), dtype=np.float64)
         xy = np.column_stack([(arr - plane_o) @ e1, (arr - plane_o) @ e2])
@@ -1025,7 +1149,7 @@ def _compute_cross_sections(
     if slice_mode == "global_z":
         for zq in z_stations:
             plane_o = origin + zq * axis_unit
-            inter_pts = _slice_intersections(centroids_nm, topology, plane_o, axis_unit)
+            inter_pts = _slice_intersections(centroids_nm, topology, plane_o, axis_unit, curves)
             slices_out.append(
                 _evaluate_single_slice(
                     inter_pts,
@@ -1042,6 +1166,24 @@ def _compute_cross_sections(
         return slices_out, warnings_list
 
     # slice_mode == "local_ptf"
+    lengths = [sum(np.linalg.norm(np.diff(centroids_nm[seg], axis=0), axis=1).sum() for seg in pf.contiguous_segments) for pf in topology.protofilaments]
+    # Staggered ends naturally omit some PFs; assess the common shaft.
+    coverage = max(coverages, default=0.0)
+    report = topology.integrity_report
+    ring_defect = bool(report.missing_pf_slots or report.truncated_protofilaments or
+                       any(p['state'] == 'separated' for i in (interfaces or [])
+                           for p in i['pairs']))
+    fallback = None
+    if ring_defect and lengths and np.median(lengths) <= 2.2 * ref_radius_nm and coverage < 280:
+        fallback = 'short_tube_incomplete_ring'
+    elif ring_defect and coverage <= 180:
+        fallback = 'insufficient_intact_coverage'
+    elif len(raw_centers_3d) < 3:
+        fallback = 'insufficient_centerline_stations'
+    if fallback:
+        if centerline_out is not None:
+            centerline_out.update(reason=fallback, points=[(origin + z * axis_unit).tolist() for z in z_stations], frame=_StraightFrame(origin, axis_unit, e1, e2))
+        return [_evaluate_single_slice(_slice_intersections(centroids_nm, topology, origin + z * axis_unit, axis_unit, curves), origin + z * axis_unit, axis_unit, e1, e2, ref_radius_nm, coord_s=float(z), coord_z=float(z), slice_mode='local_ptf') for z in z_stations], warnings_list
     if len(raw_centers_3d) < 3:
         warnings_list.append(
             f"Insufficient valid axial stations ({len(raw_centers_3d)} < 3) for local_ptf centerline fit; "
@@ -1050,13 +1192,11 @@ def _compute_cross_sections(
         return [], warnings_list
 
     c_arr = np.asarray(raw_centers_3d, dtype=np.float64)
-    # Arc-length parameter s along raw centerline points
-    ds = np.linalg.norm(np.diff(c_arr, axis=0), axis=1)
-    s_raw = np.concatenate([[0.0], np.cumsum(ds)])
-    s_center = s_raw - s_raw.mean()
-
-    # Smooth quadratic (or cubic for long tubes >= 8 stations) polynomial fit C(s)
-    deg = 2 if len(s_raw) < 8 else 3
+    # Fit only intact shaft stations; use global axial coordinates for all slices.
+    s_raw = np.asarray(raw_z_valid, dtype=np.float64)
+    s_mean = s_raw.mean()
+    s_center = s_raw - s_mean
+    deg = 2 if len(s_raw) >= 4 else 1
     poly_coeffs = [np.polyfit(s_center, c_arr[:, dim], deg=deg) for dim in range(3)]
     c_fit = np.column_stack([np.polyval(poly_coeffs[d], s_center) for d in range(3)])
     fit_rmse = float(np.sqrt(np.mean(np.sum((c_arr - c_fit) ** 2, axis=1))))
@@ -1065,6 +1205,9 @@ def _compute_cross_sections(
             f"Centerline fit RMSE ({fit_rmse:.3f} nm > 1.5 nm) indicates severely degraded cylinder; "
             "local_ptf flattening results may be unreliable."
         )
+        if centerline_out is not None:
+            centerline_out.update(reason='centerline_fit_rmse', points=[(origin + z * axis_unit).tolist() for z in z_stations], frame=_StraightFrame(origin, axis_unit, e1, e2))
+        return [_evaluate_single_slice(_slice_intersections(centroids_nm, topology, origin + z * axis_unit, axis_unit, curves), origin + z * axis_unit, axis_unit, e1, e2, ref_radius_nm, coord_s=float(z), coord_z=float(z), slice_mode='local_ptf') for z in z_stations], warnings_list
 
     # Analytical tangent T(s) = dC/ds normalized
     d_coeffs = [np.polyder(pc) for pc in poly_coeffs]
@@ -1076,27 +1219,34 @@ def _compute_cross_sections(
         if np.dot(tangents[m], axis_unit) < 0:
             tangents[m] = -tangents[m]
 
-    # Parallel Transport Frame (N, B) seeded from reference basis e1
+    # Build the frame on the shaft and extend its endpoint tangents to all stations.
     N_frames, B_frames = build_parallel_transport_frames(c_fit, tangents, ref_e1=e1)
+    frame = _PolynomialFrame(s_raw, poly_coeffs, s_mean, tangents, N_frames)
+    if centerline_out is not None:
+        centerline_out.update(reason=None, points=c_fit.tolist(), frame=frame)
 
-    for m in range(len(c_fit)):
-        cm = c_fit[m]
-        tm = tangents[m]
-        nm = N_frames[m]
-        bm = B_frames[m]
-        inter_pts = _slice_intersections(centroids_nm, topology, cm, tm)
+    d_coeffs = [np.polyder(pc) for pc in poly_coeffs]
+    for z in z_stations:
+        shaft_z = float(np.clip(z, s_raw[0], s_raw[-1]))
+        cm = frame._center(shaft_z)
+        derivative = np.array([np.polyval(dc, shaft_z - s_mean) for dc in d_coeffs])
+        tm = derivative / np.linalg.norm(derivative)
+        if np.dot(tm, axis_unit) < 0:
+            tm = -tm
+        if z != shaft_z:
+            cm = cm + (z - shaft_z) * derivative
+        idx = int(np.argmin(abs(s_raw - shaft_z)))
+        nm = _rodrigues_transport(tangents[idx], tm, N_frames[idx])
+        nm -= np.dot(nm, tm) * tm
+        nm /= np.linalg.norm(nm)
+        bm = np.cross(tm, nm)
+        inter_pts = _slice_intersections(centroids_nm, topology, cm, tm, curves)
         slices_out.append(
             _evaluate_single_slice(
-                inter_pts,
-                cm,
-                tm,
-                nm,
-                bm,
-                ref_radius_nm,
-                coord_s=float(s_raw[m]),
+                inter_pts, cm, tm, nm, bm, ref_radius_nm,
+                coord_s=float(z - s_raw[0]),
                 coord_z=float((cm - origin) @ axis_unit),
-                slice_mode="local_ptf",
-                centerline_fit_rmse_nm=fit_rmse,
+                slice_mode="local_ptf", centerline_fit_rmse_nm=fit_rmse,
             )
         )
     return slices_out, warnings_list
@@ -1224,6 +1374,8 @@ class FrameGeometryResult:
     basis_e2: Optional[list[float]] = None
     monomer_centroids_nm: Optional[np.ndarray] = None
     closure_metrics: list[dict] = field(default_factory=list)
+    centerline_points_nm: list = field(default_factory=list)
+    centerline_fallback_reason: Optional[str] = None
 
 
 def evaluate_frame_geometry(
@@ -1239,6 +1391,8 @@ def evaluate_frame_geometry(
     monomer_atom_indices: Optional[Sequence[np.ndarray]] = None,
     axis_mode: Literal["anchored", "per_frame"] = "anchored",
     slice_mode: Literal["local_ptf", "global_z"] = "local_ptf",
+    curve_cutoff_nm: Optional[float] = None,
+    zigzag_offset_nm: Optional[np.ndarray] = None,
 ) -> FrameGeometryResult:
     """Evaluate Groups A-E, PTF cross-sections, opposite-PF curvature decoupling, and summary card.
 
@@ -1436,6 +1590,12 @@ def evaluate_frame_geometry(
     prof = contact_profile or (contact_bank.profile if contact_bank is not None else None)
 
     ref_mon_rise_nm = float(user_baseline.monomer_rise_nm)
+    lateral_trees = []
+    if contact_bank is not None and full_coords_nm is not None:
+        lateral_trees = [cKDTree(full_coords_nm[idx]) for idx in contact_bank.lateral_core_indices]
+    # Project rigidly aligned reference midpoints into the displayed frame's axial coordinates.
+    ref_projection = to_reference @ axis_unit
+    ref_offset = (shift @ to_reference + origin) @ axis_unit
     for ifc in topology.interfaces:
         vi = pf_dir_map[ifc.pf_i]
         vj = pf_dir_map[ifc.pf_j]
@@ -1446,6 +1606,7 @@ def evaluate_frame_geometry(
         pair_rows: list[dict] = []
         ref_z_by_rank: dict[int, float] = {}
         contact_z_q_by_rank: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        ref_contact_z_q_by_rank: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         for p in ifc.pairs:
             pa, pb = pts[p.monomer_i], pts[p.monomer_j]
             ref_mid = 0.5 * (ref_pts[p.monomer_i] + ref_pts[p.monomer_j])
@@ -1478,14 +1639,21 @@ def evaluate_frame_geometry(
             ):
                 key = (ifc.interface_id, p.axial_rank)
                 if key in contact_bank.lateral_contacts:
-                    pair_contacts = contact_bank.lateral_contacts[key]
-                    q_each, q_val, q_hard, n_nat_c = _evaluate_contact_q_array(
-                        full_coords_nm, pair_contacts, contact_bank.profile
-                    )
-                    if n_nat_c > 0:
-                        c_mid = 0.5 * (full_coords_nm[pair_contacts.idx_a] + full_coords_nm[pair_contacts.idx_b])
-                        c_z = (c_mid - origin) @ axis_unit
-                        contact_z_q_by_rank[int(p.axial_rank)] = (c_z, q_each)
+                    ref_contacts = contact_bank.lateral_contacts[key]
+                    n_nat_c = ref_contacts.n_within_cutoff
+                    if ref_contacts.weight_sum > 1e-6:
+                        c_mid, weights, n_current = _scan_lateral_contacts(
+                            lateral_trees[p.monomer_i], lateral_trees[p.monomer_j],
+                            contact_bank.profile.native_contact_cutoff,
+                        )
+                        q_val = min(1.0, float(weights.sum()) / ref_contacts.weight_sum)
+                        if n_nat_c:
+                            q_hard = min(1.0, n_current / n_nat_c)
+                        rank = int(p.axial_rank)
+                        contact_z_q_by_rank[rank] = ((c_mid - origin) @ axis_unit, weights)
+                        ref_contact_z_q_by_rank[rank] = (
+                            ref_contacts.midpoints_nm @ ref_projection - ref_offset, ref_contacts.weights,
+                        )
                     if np.isfinite(q_val):
                         all_native_q.append(q_val)
                         if contact_bank.profile.reference_Q_mean is not None:
@@ -1566,6 +1734,7 @@ def evaluate_frame_geometry(
                 ref_z_by_rank,
                 contact_z_q_by_rank,
                 ref_mon_rise_nm,
+                ref_contact_z_q_by_rank=ref_contact_z_q_by_rank,
             )
         else:
             axial_q_profile, axial_d_perp_profile = [], []
@@ -1659,7 +1828,79 @@ def evaluate_frame_geometry(
             }
         )
 
+    # Curves are constructed only after bond states are known, so ruptures are never bridged.
+    d0 = calibrate_lattice_zigzag(topology, topology.ref_centroids_nm) if zigzag_offset_nm is None else np.asarray(zigzag_offset_nm, dtype=float)
+    broken = {frozenset((r['monomer_minus'], r['monomer_plus'])) for r in longitudinal_metrics if r['state'] == 'separated'}
+    curves = {}
+    by_monomer = {}
+    pf_by_id = {p.pf_id: p for p in topology.protofilaments}
+    for row in pf_metrics:
+        pf = pf_by_id[row['pf_id']]
+        ref_pos = ref_pts[pf.monomer_indices].mean(axis=0) - origin
+        radial = ref_pos - np.dot(ref_pos, axis_unit) * axis_unit
+        radial /= max(np.linalg.norm(radial), 1e-12)
+        segments = []
+        for original in pf.contiguous_segments:
+            current = []
+            for mon in original:
+                if current and frozenset((current[-1], mon)) in broken:
+                    segments.append(current)
+                    current = []
+                current.append(mon)
+            if current:
+                segments.append(current)
+        fitted = []
+        for seg in segments:
+            if len(seg) < 2:
+                continue
+            # Preserve the parity established by the full PF when a segment starts after a gap.
+            parity = pf.monomer_indices.index(seg[0]) if isinstance(pf.monomer_indices, list) else list(pf.monomer_indices).index(seg[0])
+            clean = dezigzag_segment(pts[seg], radial, d0 * (-1.0) ** parity)
+            try:
+                c = ProtofilamentCurve(clean, ref_mon_rise_nm, curve_cutoff_nm)
+            except ValueError:
+                continue
+            fitted.append((seg, c))
+            for j, mon in enumerate(seg):
+                by_monomer[mon] = (c, c.s[j])
+        curves[pf.pf_id] = fitted
+        row['theta_tip_chord_deg'] = row['theta_tip_deg']
+        row['curve_segments_nm'] = [c.sample().tolist() for _, c in fitted]
+        primary = max(fitted, key=lambda item: len(item[0]), default=None)
+        if primary:
+            c = primary[1]
+            row.update(curve_fit_rmse_nm=c.rmse_fit_nm, curve_edf=c.edf, curve_cutoff_nm=c.cutoff_nm, curve_kink_warning=c.kink_warning)
+            kv = c.curvature(np.linspace(0, c.length, max(16, len(c.s) * 8)))
+            if np.isfinite(kv).all():
+                mean_k = np.mean(kv, axis=0)
+                k2d = np.array([mean_k @ e1, mean_k @ e2])
+                row['kappa_2d_nm_inv'] = k2d.tolist()
+                pf_kappas[pf.pf_id] = k2d
+                er2 = np.array([radial @ e1, radial @ e2])
+                er2 /= max(np.linalg.norm(er2), 1e-12)
+                pf_rad_2d[pf.pf_id] = er2
+                pf_az_rad[pf.pf_id] = float(np.mod(np.arctan2(er2[1], er2[0]), 2 * np.pi))
+                magnitudes = np.linalg.norm(kv, axis=1)
+                row['kappa_mean_nm_inv'], row['kappa_max_nm_inv'] = float(np.mean(magnitudes)), float(np.max(magnitudes))
+            else:
+                row.update(kappa_2d_nm_inv=None, kappa_mean_nm_inv=None, kappa_max_nm_inv=None)
+                pf_kappas.pop(pf.pf_id, None)
+        else:
+            row.update(curve_fit_rmse_nm=None, curve_edf=None, curve_cutoff_nm=None, curve_kink_warning=False, kappa_2d_nm_inv=None, kappa_mean_nm_inv=None, kappa_max_nm_inv=None)
+            pf_kappas.pop(pf.pf_id, None)
+    curv_decomp = decompose_opposite_pf_curvature(pf_kappas, pf_rad_2d, pf_az_rad)
+    for interface in interface_metrics:
+        angles = []
+        for pair in interface['pairs']:
+            a, b = by_monomer.get(pair['monomer_i']), by_monomer.get(pair['monomer_j'])
+            if a is not None and b is not None:
+                angle = float(np.degrees(np.arccos(np.clip(a[0].tangent(a[1]) @ b[0].tangent(b[1]), -1, 1))))
+                angles.append((pair['axial_position_nm'], angle))
+        interface['alpha_ij_plus_deg'] = max(angles, key=lambda v: v[0])[1] if angles else None
+        interface['alpha_ij_max_deg'] = max((v[1] for v in angles), default=None)
+
     # --- Group D (Cross-sections via Local PTF or global_z) ---
+    centerline = {}
     slice_metrics, slice_warnings = _compute_cross_sections(
         pts,
         topology,
@@ -1669,8 +1910,35 @@ def evaluate_frame_geometry(
         e2,
         ref_radius_nm=ref_radius_nm,
         slice_mode=slice_mode,
+        curves=curves,
+        interfaces=interface_metrics,
+        centerline_out=centerline,
     )
     warnings_list.extend(slice_warnings)
+
+    frame = centerline.get('frame', _StraightFrame(origin, axis_unit, e1, e2))
+    for row in pf_metrics:
+        pf = pf_by_id[row['pf_id']]
+        tip_id = pf.monomer_indices[-1]
+        tip = by_monomer.get(tip_id)
+        if tip is None:
+            row.update(theta_tip_tan_deg=None, s_phi_plus_end_nm=None, delta_s_phi_plus_nm=None)
+            continue
+        c, pos = tip
+        p_tip, tangent = c.evaluate(pos), c.tangent(pos)
+        center, tm, n, b = frame.at_point(p_tip)
+        ref_position = ref_pts[pf.monomer_indices].mean(axis=0) - origin
+        phi = np.arctan2(ref_position @ e2, ref_position @ e1)
+        er = np.cos(phi) * n + np.sin(phi) * b
+        ep = np.cross(tm, er)
+        row['theta_tip_deg'] = float(np.degrees(np.arctan2(tangent @ er, tangent @ tm)))
+        row['theta_tip_tan_deg'] = float(np.degrees(np.arctan2(tangent @ ep, tangent @ tm)))
+        row['radius_plus_end_nm'] = float((p_tip - center) @ er)
+        row['s_phi_plus_end_nm'] = float((p_tip - center) @ ep)
+        ref_tip = ref_pts[tip_id]
+        ref_center = origin + np.dot(ref_tip - origin, axis_unit) * axis_unit
+        ref_ep = np.cross(axis_unit, np.cos(phi) * e1 + np.sin(phi) * e2)
+        row['delta_s_phi_plus_nm'] = float(row['s_phi_plus_end_nm'] - (ref_tip - ref_center) @ ref_ep)
 
     valid_e = [s["e_memet"] for s in slice_metrics if s.get("valid_ellipse") and np.isfinite(s["e_memet"])]
     valid_eta = [s["eta"] for s in slice_metrics if s.get("valid_ellipse") and np.isfinite(s["eta"])]
@@ -1724,6 +1992,7 @@ def evaluate_frame_geometry(
         "radius_delta_from_ref_nm": float(r_mean - ref_radius_nm),
         "radius_cv": r_cv,
         "slice_coordinate_mode": slice_mode,
+        "centerline_fallback_reason": centerline.get('reason'),
         "e_memet_max": float(np.max(valid_e)) if valid_e else float("nan"),
         "e_memet_mean": float(np.mean(valid_e)) if valid_e else float("nan"),
         "eta_max": float(np.max(valid_eta)) if valid_eta else float("nan"),
@@ -1761,4 +2030,6 @@ def evaluate_frame_geometry(
         basis_e2=e2.tolist(),
         monomer_centroids_nm=pts.copy(),
         closure_metrics=closure_metrics,
+        centerline_points_nm=centerline.get('points', []),
+        centerline_fallback_reason=centerline.get('reason'),
     )

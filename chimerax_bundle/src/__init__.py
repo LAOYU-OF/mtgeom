@@ -1,23 +1,6 @@
-"""ChimeraX bundle entry point sharing the exact `mtgeom` v6.1 numerical core."""
+"""ChimeraX bundle entry point for mtgeom."""
 
 from __future__ import annotations
-
-import importlib
-import sys
-
-
-def _ensure_mtgeom_importable() -> None:
-    """Guarantee `import mtgeom` resolves to the bundled core when not installed separately."""
-    if "mtgeom" in sys.modules:
-        return
-    try:
-        importlib.import_module("mtgeom")
-    except ImportError:
-        bundled = importlib.import_module(__name__ + "._mtgeom")
-        sys.modules["mtgeom"] = bundled
-
-
-_ensure_mtgeom_importable()
 
 try:
     from chimerax.core.toolshed import BundleAPI  # type: ignore

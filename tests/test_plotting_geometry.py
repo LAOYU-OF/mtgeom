@@ -7,9 +7,15 @@ import numpy as np
 import pytest
 
 from mtgeom import plotting
-from mtgeom.baselines import default_contact_profile
-from mtgeom.geometry import _build_interface_axial_profiles, _evaluate_single_slice
+from mtgeom.baselines import build_user_reference_baseline, default_contact_profile
+from mtgeom.geometry import (
+    _build_interface_axial_profiles,
+    _evaluate_single_slice,
+    build_native_contact_bank,
+    evaluate_frame_geometry,
+)
 from mtgeom.pipeline import analyze_static, analyze_trajectory
+from mtgeom.topology import analyze_stage0_topology
 from mtgeom.synthetic import generate_synthetic_13pf_centroids, write_synthetic_dcd, write_synthetic_pdb
 
 
@@ -58,12 +64,17 @@ def test_continuous_axial_profiles_smooth_and_never_bridge_missing_gaps():
     # Dense bead-level native contacts around each pair
     rng = np.random.default_rng(7)
     contact_z_q = {}
+    ref_contact_z_q = {}
     for r in pair_rows:
         cz = r["axial_position_nm"] + rng.uniform(-1.7, 1.7, size=35)
         cq = np.clip(r["Q_lat"] + rng.normal(0.0, 0.03, size=35), 0.0, 1.0)
         contact_z_q[r["axial_rank"]] = (cz, cq)
+        ref_contact_z_q[r["axial_rank"]] = (cz, np.ones_like(cq))
 
-    q_segs, d_segs = _build_interface_axial_profiles(pair_rows, ref_z, contact_z_q, ref_monomer_rise_nm=4.07)
+    q_segs, d_segs = _build_interface_axial_profiles(
+        pair_rows, ref_z, contact_z_q, ref_monomer_rise_nm=4.07,
+        ref_contact_z_q_by_rank=ref_contact_z_q,
+    )
     assert len(q_segs) == 2
     assert len(d_segs) == 2
     # Segment 1 covers minus run, Segment 2 covers plus run — gap (-5.9 .. +1.9) is NEVER bridged
@@ -97,6 +108,56 @@ def test_continuous_axial_profiles_smooth_and_never_bridge_missing_gaps():
         assert ax.get_facecolor() == pytest.approx((1.0, 1.0, 1.0, 1.0))
     finally:
         plt.close(fig)
+
+
+@pytest.mark.parametrize("resolution", ["CG", "AA"])
+def test_lateral_q_tracks_replacement_core_contacts_and_excludes_tails(resolution):
+    centroids, subtypes, _ = generate_synthetic_13pf_centroids(n_monomers_per_pf=6)
+    topology = analyze_stage0_topology(centroids, subtypes)
+    interface = next(ifc for ifc in topology.interfaces if ifc.kind == "native_interface")
+    pair = interface.pairs[len(interface.pairs) // 2]
+    i, j = pair.monomer_i, pair.monomer_j
+    midpoint = (centroids[i] + centroids[j]) / 2
+    profile = default_contact_profile(resolution)
+    cutoff = profile.native_contact_cutoff
+    dist = cutoff - 0.1
+
+    coords = np.repeat(centroids, 3, axis=0)
+    monomers = [
+        SimpleNamespace(atom_indices=np.arange(3 * k, 3 * k + 3),
+                        selected_mask=np.array([True, True, False]))
+        for k in range(len(centroids))
+    ]
+    a, b = monomers[i].atom_indices, monomers[j].atom_indices
+    coords[a] = midpoint + [[0, 0, -1.5], [0, 0, 1.5], [0, 0, 4.0]]
+    coords[b] = midpoint + [[dist, 0, -1.5], [dist, 0, 1.5], [2.0, 0, 4.0]]
+    structure = SimpleNamespace(coords_nm=coords, monomers=monomers, selection_mode="core",
+                                resolution=resolution, source_path="synthetic")
+    baseline = build_user_reference_baseline(topology, structure, reference_source="trajectory_ref_frame")
+    bank = build_native_contact_bank(structure, topology, profile)
+
+    replacement = coords.copy()
+    replacement[b[:2]] = coords[b[:2][::-1]]
+    assert np.all(np.linalg.norm(replacement[a[:2]] - replacement[b[:2]], axis=1) > cutoff + 0.35)
+    separated = coords.copy()
+    separated[b] += [cutoff + 0.36, 0, 0]
+    tails_touching = separated.copy()
+    tails_touching[b[2]] = tails_touching[a[2]]
+
+    for frame_idx, (frame, expected) in enumerate(
+        [(coords, 1.0), (replacement, 1.0), (separated, 0.0), (tails_touching, 0.0)]
+    ):
+        result = evaluate_frame_geometry(
+            frame_idx, float(frame_idx), centroids, frame, topology,
+            user_baseline=baseline, contact_bank=bank,
+        )
+        metrics = next(row for row in result.interface_metrics if row["interface_id"] == interface.interface_id)
+        row = next(row for row in metrics["pairs"] if row["axial_rank"] == pair.axial_rank)
+        assert row["Q_lat"] == expected
+        assert metrics["Q_lat_min"] == expected
+        assert metrics["axial_q_profile"]
+        for segment in metrics["axial_q_profile"]:
+            np.testing.assert_array_equal(segment["q"], expected)
 
 
 def test_s2_redesigned_renders_intact_with_ref_truncated_and_static_self_only(tmp_path: Path):
@@ -220,146 +281,81 @@ def test_cross_gap_closure_detection_and_s1_s2_rendering(tmp_path: Path, monkeyp
         assert Path(s2_out[f"s2_cls_{lang}_png"]).exists()
 
 
-def test_t1_merged_events_closure_row_unified_legends_and_threshold_labels(tmp_path: Path, monkeypatch):
-    """T1 must merge repeated interface events into 1 row, show duration + onset CI + optional
-    de novo closure row, unified (L)/(R) legends on all 4 panels, and direct threshold labels."""
-    times = np.linspace(0.0, 50.0, 26)
+def test_t1_t2_raw_panels(tmp_path, monkeypatch):
     frames = []
-    for k, t_ns in enumerate(times):
-        cls_list = [
-            {
-                "interface_id": "PF12-PF01",
-                "n_closure_contacts": 12 if t_ns >= 10.0 else 0,
-                "c_new_max": 0.35 if t_ns >= 10.0 else 0.0,
-            }
-        ]
-        frames.append(
-            SimpleNamespace(
-                time_ns=float(t_ns),
-                summary_card={
-                    "Q_lat_mean": max(0.4, 1.0 - 0.01 * t_ns),
-                    "F_lat_sep": 0.0 if t_ns < 20.0 else 0.04,
-                    "rmsd_ref_nm": 0.03 * t_ns,
-                    "kappa_shaft_mag_nm_inv": 0.002 * (k / 25.0),
-                    "kappa_sym_nm_inv": 0.0005,
-                    "e_memet_max": 0.02 + 0.004 * t_ns,
-                    "e_memet_mean": 0.01 + 0.002 * t_ns,
-                    "eta_max": 1.02 + 0.006 * t_ns,
-                    "theta_tip_max_deg": 2.0 + 0.35 * t_ns,
-                    "theta_tip_mean_deg": 1.0 + 0.1 * t_ns,
-                    "f_flare": 0.0 if t_ns < 30.0 else 0.15,
-                    "slice_coordinate_mode": "local_ptf",
-                },
-                interface_metrics=[
-                    {"interface_id": "PF07-PF08", "kind": "native_interface", "delta_d_perp_max_nm": 0.2 + 0.05 * t_ns},
-                    {"interface_id": "PF08-PF10", "kind": "open_boundary", "delta_d_perp_max_nm": 99.0},
-                ],
-                closure_metrics=cls_list,
-            )
-        )
-
-    events = [
-        SimpleNamespace(
-            entity_id="PF07-PF08", lattice_kind="B-lattice",
-            t_onset_ns=20.0, t_onset_ci_low_ns=16.0, t_onset_ci_high_ns=24.0, t_end_ns=26.0,
-        ),
-        SimpleNamespace(
-            entity_id="PF07-PF08", lattice_kind="B-lattice",
-            t_onset_ns=34.0, t_onset_ci_low_ns=16.0, t_onset_ci_high_ns=38.0, t_end_ns=50.0,
-        ),
-        SimpleNamespace(
-            entity_id="PF13-PF01", lattice_kind="Seam",
-            t_onset_ns=14.0, t_onset_ci_low_ns=10.0, t_onset_ci_high_ns=18.0, t_end_ns=50.0,
-        ),
+    for j, t in enumerate([0., .1, 2.]):
+        frames.append(SimpleNamespace(time_ns=t, summary_card=dict(ILR_pct=[0,-35,15][j],
+            T_nm_inv3=100+j,rmsd_ref_nm=j,kappa_shaft_mag_nm_inv=j/1000,
+            e_memet_max=.5,e_memet_mean=.3,theta_tip_max_deg=20,theta_tip_mean_deg=10),
+            interface_metrics=[dict(kind="native_interface",lattice_kind=kind,
+                interface_id=label,ILR_pct=v) for kind,label,v in
+                [("B-lattice","PF01-PF02",j),("Seam","PF13-PF01",-30*j)]]))
+    res=SimpleNamespace(frame_results=frames)
+    monkeypatch.setattr(plotting,"_save_dual",lambda fig,*a,**kw:fig)
+    for lang in ("en","zh"):
+        fig=plotting.plot_t1_trajectory_overview(res,tmp_path/"a",lang=lang)
+        # 4 primary panels + 1 synced secondary y-axis for T on Panel 1
+        assert len(fig.axes)==5
+        assert [line.get_label() for line in fig.axes[1].lines] == ["管身曲率" if lang=="zh" else "Shaft curvature"]
+        np.testing.assert_allclose(fig.axes[1].lines[0].get_ydata(),[0,.001,.002])
+        np.testing.assert_equal(fig.axes[0].lines[0].get_ydata(),[0,-35,15])
+        assert "T" in fig.axes[4].get_ylabel()
+        assert "ILR" in fig.axes[0].get_ylabel()
+        assert "RMSD" not in " ".join(ax.get_ylabel() + ax.get_title() for ax in fig.axes)
+        fig.clear()
+        fig=plotting.plot_t2_interface_kymograph(res,tmp_path/"b",lang=lang)
+        assert len(fig.axes)==2 and not fig.axes[0].patches
+        mesh,=fig.axes[0].collections
+        assert mesh.cmap.name == "RdBu_r"
+        assert mesh.norm(0)==.5 and mesh.norm.vmin<=-60 and mesh.norm.vmax>=100
+        np.testing.assert_equal(mesh.get_array().reshape(2,3),[[0,-30,-60],[0,1,2]])
+        assert "PF13" in fig.axes[0].get_yticklabels()[0].get_text()
+        assert fig.axes[0].get_yticklabels()[0].get_color() == "#8a5a00"
+        fig.clear()
+    # Backward-compatibility fallback for legacy cached results containing only CRR_pct
+    legacy_frames = [
+        SimpleNamespace(time_ns=t, summary_card=dict(CRR_pct=[100, 125, 90][j],
+            T_nm_inv3=[100.0, 125.0, 90.0][j], kappa_shaft_mag_nm_inv=0.0,
+            e_memet_max=0.1, e_memet_mean=0.1, theta_tip_max_deg=1.0, theta_tip_mean_deg=1.0),
+            interface_metrics=[dict(kind="native_interface", lattice_kind="Seam",
+                interface_id="PF13-PF01", CRR_pct=[100, 125, 90][j])])
+        for j, t in enumerate([0., 1., 2.])
     ]
-    diag = SimpleNamespace(ref_start_ns=0.0, ref_end_ns=4.0)
-    mock_res = SimpleNamespace(
-        frame_results=frames,
-        lateral_events=events,
-        ref_window_diagnostics=diag,
-    )
+    legacy_res = SimpleNamespace(frame_results=legacy_frames)
+    fig = plotting.plot_t1_trajectory_overview(legacy_res, tmp_path / "legacy_t1", lang="en")
+    np.testing.assert_allclose(fig.axes[0].lines[0].get_ydata(), [0.0, -25.0, 10.0])
+    fig.clear()
+    fig = plotting.plot_t2_interface_kymograph(legacy_res, tmp_path / "legacy_t2", lang="en")
+    mesh, = fig.axes[0].collections
+    np.testing.assert_allclose(mesh.get_array().reshape(1, 3), [[0.0, -25.0, 10.0]])
+    fig.clear()
+    assert not hasattr(plotting,"plot_c1_multi_run_comparison")
 
-    captured = {}
-    orig_save = plotting._save_dual
 
-    def intercept_t1(fig, out_base, vector_fmt):
-        try:
-            event_ax = fig.axes[0]
-            panel_axes = fig.axes[1:5]
-            captured["n_axes"] = len(fig.axes)
-            captured["strip_title"] = event_ax.get_title(loc="left")
-            captured["strip_yticks"] = [lbl.get_text() for lbl in event_ax.get_yticklabels()]
-            captured["strip_legend"] = [lbl.get_text() for lbl in event_ax.get_legend().get_texts()]
-            captured["strip_collections"] = len(event_ax.collections)
-            captured["strip_patches"] = len(event_ax.patches)
-            captured["p1_patches"] = len(panel_axes[0].patches)
-            captured["panel_legends"] = [
-                [lbl.get_text() for lbl in ax.get_legend().get_texts()] for ax in panel_axes
-            ]
-            # Panel 1 right twin axis is fig.axes[5] (ax0r), Panel 2 right twin axis is fig.axes[6] (ax1r)
-            captured["p1_ry_label"] = fig.axes[5].get_ylabel()
-            captured["p1_ry_ylim"] = fig.axes[5].get_ylim()
-            captured["p2_ry_color"] = fig.axes[6].yaxis.label.get_color()
-            captured["p1_texts"] = [txt.get_text() for txt in panel_axes[0].texts]
-            captured["p3_texts"] = [txt.get_text() for txt in panel_axes[2].texts]
-            captured["p4_texts"] = [txt.get_text() for txt in panel_axes[3].texts]
-            # Both tip-angle curves in Panel 4 share OKABE_ITO[3] pink hue
-            captured["p4_legend_colors"] = [
-                h.get_color() for h in panel_axes[3].get_legend().legend_handles[:2]
-            ]
-        finally:
-            plt.close(fig)
-        return {}
+def test_contact_retention_weights_pbc_and_new_partners():
+    from mtgeom.retention import Retention,weights,percent,loss_percent
+    assert np.isnan(percent(10,0))
+    assert np.isnan(loss_percent(10,0))
+    assert weights(1.1)==0 and weights(.2)==weights(.46)
+    assert weights(.9)==pytest.approx((.9**-3-1.1**-3)/3)
+    pf=[SimpleNamespace(pf_id=i+1,monomer_indices=[i]) for i in range(3)]
+    st=SimpleNamespace(resolution="CG",monomers=[SimpleNamespace(crr_indices=np.array(x))
+        for x in ([0],[1,2],[3])])
+    r=Retention(st,SimpleNamespace(protofilaments=pf))
+    def evaluate(x):
+        f=SimpleNamespace(summary_card={},interface_metrics=[dict(kind="native_interface",
+            pf_i=i,pf_j=i+1,pairs=[dict(monomer_i=i-1,monomer_j=i)]) for i in (1,2)])
+        r.add(f,np.array([[v,0,0] for v in x]),np.full(3,10.))
+        return f
+    first=evaluate([0,9.2,3,3.6])
+    assert first.summary_card["ILR_pct"]==pytest.approx(0)
+    final=evaluate([0,4,.5,6])
+    assert final.interface_metrics[0]["ILR_pct"]==pytest.approx(100*(1-weights(.5)/weights(.8)))
+    assert final.interface_metrics[1]["ILR_pct"]==pytest.approx(100)
+    assert final.summary_card["ILR_pct"]==pytest.approx(100*(1-weights(.5)/(weights(.8)+weights(.6))))
+    assert final.interface_metrics[0]["pairs"][0]["local_ILR_pct"]==pytest.approx(final.interface_metrics[0]["ILR_pct"])
 
-    monkeypatch.setattr(plotting, "_save_dual", intercept_t1)
 
-    # 1. Explicit ref_window mode: gray band + BH-FDR strip title, NO Onset CI whisker, clean Panels 3 & 4
-    plotting.plot_t1_trajectory_overview(mock_res, tmp_path / "t1_en", lang="en")
-    assert captured["n_axes"] == 7  # 1 event strip + 4 panels + 2 right twin axes (Panels 1 & 2 only)
-    assert captured["strip_yticks"] == ["★ PF13-PF01", "PF07-PF08", "PF12-PF01 [Closure]"]
-    assert captured["strip_collections"] == 4  # 3 lateral duration bars + 1 closure bar (zero CI whiskers)
-    assert "BH-FDR q < 0.05 vs. Ref" in captured["strip_title"]
-    assert captured["strip_legend"] == ["Separated duration", "De novo closure"]
-    assert "Onset" not in captured["strip_legend"]
-    assert "Onset CI" not in captured["strip_legend"]
-    assert captured["p1_patches"] == 1  # gray reference window band
-    assert captured["p1_ry_label"] == "Max Δd_perp (nm)"
-    # Native max Δd_perp peaks at 2.7 nm (open_boundary=99.0 must be excluded!)
-    assert captured["p1_ry_ylim"][1] == pytest.approx(1.15 * 2.7, rel=1e-3)
-    assert captured["p2_ry_color"] == plotting.OKABE_ITO[2]
-    assert captured["panel_legends"][0] == ["Q_lat mean (L)", "Max Δd_perp (R)"]
-    assert captured["panel_legends"][1] == ["RMSD_ref (L)", "|κ_shaft| (R)"]
-    assert captured["panel_legends"][2] == ["e_max (PTF)", "e_mean"]
-    assert captured["panel_legends"][3] == ["θ_tip max", "θ_tip mean"]
-    assert captured["p4_legend_colors"] == [plotting.OKABE_ITO[3], plotting.OKABE_ITO[3]]
-    assert any("Ref" in s for s in captured["p1_texts"])
-    assert captured["p3_texts"] == []
-    assert captured["p4_texts"] == []
-
-    # 2. Pure physical persistence mode (ref_window_diagnostics=None): NO gray band, NO Ref badge, clean title
-    mock_no_ref = SimpleNamespace(frame_results=frames, lateral_events=events, ref_window_diagnostics=None)
-    plotting.plot_t1_trajectory_overview(mock_no_ref, tmp_path / "t1_noref", lang="en")
-    assert captured["p1_patches"] == 0
-    assert captured["strip_patches"] == 0
-    assert captured["p1_texts"] == []
-    assert "BH-FDR" not in captured["strip_title"]
-
-    # 3. Optional show_reference_lines=True draws physical reference thresholds & Panel 4 flaring %
-    plotting.plot_t1_trajectory_overview(mock_res, tmp_path / "t1_ref", lang="en", show_reference_lines=True)
-    assert captured["n_axes"] == 8  # +1 right twin axis on Panel 4 for Flaring PFs %
-    assert captured["panel_legends"][2] == ["e_max (PTF)", "e_mean"]
-    assert captured["panel_legends"][3] == ["θ_tip max (L)", "θ_tip mean (L)", "Flaring PFs % (R)"]
-    assert "0.15 (moderate)" in captured["p3_texts"]
-    assert "0.222 (Brazier)" in captured["p3_texts"]
-    assert "12° (onset)" in captured["p4_texts"]
-    assert "20° (strong)" in captured["p4_texts"]
-
-    # 4. Verify EN and ZH export cleanly with 0 glyph warnings
-    monkeypatch.setattr(plotting, "_save_dual", orig_save)
-    for lang in ("en", "zh"):
-        out = plotting.plot_t1_trajectory_overview(mock_no_ref, tmp_path / f"t1_out_{lang}", lang=lang)
-        assert Path(out[f"t1_out_{lang}_png"]).exists()
-        assert Path(out[f"t1_out_{lang}_pdf"]).exists()
 
 
 def test_cg_threshold_110nm_and_optional_ref_window_modes(tmp_path: Path):
@@ -416,160 +412,6 @@ def test_missing_values_are_not_filled_or_averaged_across():
     assert result[1] <= 2
     assert result[3] >= 8
     assert plotting._smoothing_window(np.r_[np.arange(80), 100.0], 40) == 1
-    assert np.isnan(plotting._window_stats(np.array([0, 1, 2]), [0, np.nan, 2], 0, 2)[0])
-    mean, sd = plotting._window_stats(np.array([0, 1, 4]), [0, 1, 4], 1.5, 4)
-    assert mean == pytest.approx(2.75)
-    assert sd == pytest.approx(2.5 / np.sqrt(12))
-
-
-def test_c1_labels_unavailable_values_without_zero_bars(tmp_path, monkeypatch):
-    """C1 2x2 layout (e_max & θ_tip max) must show Window badge, print explicit mean ± SD
-    including SD = 0, label unavailable values as N/A without zero bars, and export EN/ZH cleanly."""
-    captured = {}
-    orig_save = plotting._save_dual
-
-    def intercept(fig, out_base, vector_fmt):
-        try:
-            captured["n_axes"] = len(fig.axes)
-            ax_e_ts, ax_t_ts, ax_e_bar, ax_t_bar = fig.axes
-            captured["ts_badges"] = [
-                [t.get_text() for t in ax_e_ts.texts],
-                [t.get_text() for t in ax_t_ts.texts],
-            ]
-            captured["e_bar_heights"] = [p.get_height() for p in ax_e_bar.patches]
-            captured["e_bar_texts"] = [t.get_text() for t in ax_e_bar.texts]
-            captured["t_bar_heights"] = [p.get_height() for p in ax_t_bar.patches]
-            captured["t_bar_texts"] = [t.get_text() for t in ax_t_bar.texts]
-            captured["fig_legend_labels"] = [t.get_text() for t in fig.legends[0].get_texts()]
-        finally:
-            plt.close(fig)
-        return {}
-
-    monkeypatch.setattr(plotting, "_save_dual", intercept)
-    complete = SimpleNamespace(frame_results=[
-        SimpleNamespace(time_ns=t, summary_card={"e_memet_max": 0.2, "theta_tip_max_deg": 12.0 + t})
-        for t in [0.0, 1.0, 2.0]
-    ])
-    incomplete = SimpleNamespace(frame_results=[
-        SimpleNamespace(time_ns=t, summary_card={"e_memet_max": np.nan, "theta_tip_max_deg": np.nan})
-        for t in [0.0, 1.0, 2.0]
-    ])
-    plotting.plot_c1_multi_run_comparison([("complete", complete), ("incomplete", incomplete)], tmp_path / "C1")
-    assert captured["n_axes"] == 4
-    assert captured["ts_badges"] == [["Window"], ["Window"]]
-    assert captured["e_bar_heights"] == [pytest.approx(0.2)]
-    assert captured["e_bar_texts"] == ["0.200 ± 0.000", "N/A"]
-    assert len(captured["t_bar_heights"]) == 1
-    assert captured["t_bar_texts"][1] == "N/A"
-    assert "±" in captured["t_bar_texts"][0]
-    assert captured["fig_legend_labels"] == ["complete", "incomplete"]
-
-    # Export real PNG + PDF in both EN and ZH with 0 warnings
-    monkeypatch.setattr(plotting, "_save_dual", orig_save)
-    for lang in ("en", "zh"):
-        out = plotting.plot_c1_multi_run_comparison(
-            [("complete", complete), ("incomplete", incomplete)],
-            tmp_path / f"C1_real_{lang}",
-            lang=lang,
-        )
-        assert Path(out[f"C1_real_{lang}_png"]).exists()
-        assert Path(out[f"C1_real_{lang}_pdf"]).exists()
-
-
-def test_t2_kymograph_outlines_peak_labels_and_closure_strip(tmp_path: Path, monkeypatch):
-    """T2 must draw cyan same-pair separation outlines on Min Q_lat, print numeric peak labels,
-    color separated Peak bars vermilion vs intact slate, and show linked W_open/C_new closure strip
-    when active while omitting it on intact 13-PF tubes."""
-    times = np.linspace(0.0, 40.0, 9)
-
-    def _make_frames(with_closure: bool):
-        frs = []
-        for idx, t_ns in enumerate(times):
-            # PF13-PF01 (Seam) separated at frames 4..8; PF01-PF02 intact; PF02-PF03 separated at frames 2..3 and 6..7
-            ims = [
-                {
-                    "interface_id": "PF01-PF02", "kind": "native_interface", "lattice_kind": "B-lattice",
-                    "delta_d_perp_max_nm": 0.45, "Q_lat_min": 0.65, "n_separated_pairs": 0,
-                },
-                {
-                    "interface_id": "PF02-PF03", "kind": "native_interface", "lattice_kind": "B-lattice",
-                    "delta_d_perp_max_nm": 1.75 if idx in (2, 3, 6, 7) else 0.30,
-                    "Q_lat_min": 0.04 if idx in (2, 3, 6, 7) else 0.72,
-                    "n_separated_pairs": 2 if idx in (2, 3, 6, 7) else 0,
-                },
-                {
-                    "interface_id": "PF13-PF01", "kind": "native_interface", "lattice_kind": "Seam",
-                    "delta_d_perp_max_nm": 2.40 if idx >= 4 else 0.25,
-                    "Q_lat_min": 0.05 if idx >= 4 else 0.80,
-                    "n_separated_pairs": 3 if idx >= 4 else 0,
-                },
-            ]
-            cls = []
-            if with_closure:
-                cls = [
-                    {
-                        "interface_id": "PF12-PF01",
-                        "source_kind": "truncated_pf",
-                        "n_closure_contacts": 18 if idx >= 2 else 0,
-                        "min_gap_d_perp_nm": 5.30 if idx >= 2 else 10.40,
-                        "c_new_max": 0.88 if idx >= 2 else 0.0,
-                    }
-                ]
-            frs.append(SimpleNamespace(time_ns=float(t_ns), interface_metrics=ims, closure_metrics=cls))
-        return SimpleNamespace(frame_results=frs)
-
-    captured = {}
-    orig_save = plotting._save_dual
-
-    def intercept_t2(fig, out_base, vector_fmt):
-        try:
-            captured["n_axes"] = len(fig.axes)
-            ax1, ax2, ax3 = fig.axes[0], fig.axes[2], fig.axes[4]
-            captured["ax1_yticks"] = [lbl.get_text() for lbl in ax1.get_yticklabels()]
-            captured["seam_color"] = ax1.get_yticklabels()[0].get_color()
-            captured["ax2_cyan_patches"] = [
-                p for p in ax2.patches
-                if p.get_edgecolor()[:3] == pytest.approx((0.0, 229.0 / 255.0, 1.0), abs=0.02)
-            ]
-            captured["ax3_texts"] = [txt.get_text() for txt in ax3.texts]
-            captured["ax3_xlabel"] = ax3.get_xlabel()
-            if len(fig.axes) > 5:
-                ax_w, ax_c, ax_cp = fig.axes[5], fig.axes[6], fig.axes[7]
-                captured["cls_yticks"] = [lbl.get_text() for lbl in ax_w.get_yticklabels()]
-                captured["cls_label_color"] = ax_w.get_yticklabels()[0].get_color()
-                captured["ax_cp_texts"] = [txt.get_text() for txt in ax_cp.texts]
-        finally:
-            plt.close(fig)
-        return {}
-
-    monkeypatch.setattr(plotting, "_save_dual", intercept_t2)
-
-    # 1. With cross-gap closure strip
-    res_cls = _make_frames(with_closure=True)
-    plotting.plot_t2_interface_kymograph(res_cls, tmp_path / "t2_cls", lang="en")
-    assert captured["n_axes"] == 10  # 5 main (ax1, cax1, ax2, cax2, ax3) + 5 closure (ax_w, ax_c, ax_cp, cax_w, cax_c)
-    assert captured["ax1_yticks"][0] == "★ PF13-PF01"
-    assert captured["seam_color"] == "#8a5a00"
-    assert len(captured["ax2_cyan_patches"]) == 3  # 1 run on PF13-PF01 + 2 runs on PF02-PF03
-    assert captured["ax3_texts"] == ["2.40", "0.45", "1.75"]
-    assert captured["ax3_xlabel"] == ""  # omitted to prevent collision with Peak C_new title below
-    assert captured["cls_yticks"] == ["PF12-PF01 [Closure]"]
-    assert captured["cls_label_color"] == "#047857"
-    assert captured["ax_cp_texts"] == ["0.88"]
-
-    # 2. Without closure (intact tube) -> closure strip omitted cleanly
-    res_intact = _make_frames(with_closure=False)
-    plotting.plot_t2_interface_kymograph(res_intact, tmp_path / "t2_intact", lang="en")
-    assert captured["n_axes"] == 5
-    assert captured["ax3_xlabel"] == "nm"
-    assert len(captured["ax2_cyan_patches"]) == 3
-
-    # 3. Export real PNG + PDF in both EN and ZH with 0 warnings
-    monkeypatch.setattr(plotting, "_save_dual", orig_save)
-    for lang in ("en", "zh"):
-        out = plotting.plot_t2_interface_kymograph(res_cls, tmp_path / f"t2_real_{lang}", lang=lang)
-        assert Path(out[f"t2_real_{lang}_png"]).exists()
-        assert Path(out[f"t2_real_{lang}_pdf"]).exists()
 
 
 def test_t3_pf_kymograph_dual_heatmaps_masking_and_final_bars(tmp_path: Path, monkeypatch):
@@ -667,3 +509,21 @@ def test_t3_pf_kymograph_dual_heatmaps_masking_and_final_bars(tmp_path: Path, mo
         out = plotting.plot_t3_pf_kymograph(res_def, tmp_path / f"t3_real_{lang}", lang=lang)
         assert Path(out[f"t3_real_{lang}_png"]).exists()
         assert Path(out[f"t3_real_{lang}_pdf"]).exists()
+
+
+def test_crr_box_tracks_each_dcd_frame(tmp_path):
+    from mtgeom.io_readers import DCDTrajectoryReader
+    import struct
+    path=write_synthetic_dcd(tmp_path/"box.dcd",[np.zeros((2,3))]*2)
+    reader = DCDTrajectoryReader(path,length_unit="A")
+    binary = path.read_bytes()
+    hdr = bytearray(binary[:reader.data_offset])
+    struct.pack_into("<i",hdr,8+10*4,1)
+    for i in range(2):
+        start=reader.data_offset+i*reader.frame_bytes
+        hdr.extend(struct.pack("<i6di",48,100+10*i,0,70,0,0,80,48))
+        hdr.extend(binary[start:start+reader.frame_bytes])
+    path.write_bytes(hdr)
+    reader=DCDTrajectoryReader(path,length_unit="A")
+    for i,_ in reader.iter_frames_nm():
+        np.testing.assert_allclose(reader.box_nm,[10+i,7,8])

@@ -15,7 +15,7 @@ from typing import Literal, Optional, Sequence
 import numpy as np
 from scipy.optimize import least_squares
 
-from .io_readers import StructureTopology
+from .io_readers import StructureTopology, _AA3_TO_1
 
 
 @dataclass
@@ -202,6 +202,40 @@ def compute_monomer_centroids(structure: StructureTopology, coords_nm: Optional[
     return out
 
 
+def compute_monomer_polarity_vectors(
+    structure: StructureTopology, coords_nm: Optional[np.ndarray] = None
+) -> np.ndarray:
+    """Return T7/H8-to-T4 backbone centroid vectors (nm) in monomer order."""
+    xyz = structure.coords_nm if coords_nm is None else coords_nm
+    vectors = np.full((len(structure.monomers), 3), np.nan)
+    for idx, mon in enumerate(structure.monomers):
+        seq = "".join(_AA3_TO_1.get(name.upper(), "X") for name in mon.resnames)
+        motif = "GGGTGSG" if "GGGTGSG" in seq else "GGTGSG"
+        start = seq.find(motif)
+        if start >= 0:
+            if start + 118 > len(seq):
+                continue
+            t4 = mon.atom_indices[start:start + len(motif)]
+            t7 = mon.atom_indices[start + 103:start + 118]
+        else:
+            if len(seq) < 300 or mon.subunit_type not in ("alpha", "beta"):
+                continue
+            t4_mask = (mon.resids >= 142) & (mon.resids <= 148)
+            t7_mask = (mon.resids >= 245) & (mon.resids <= 259)
+            if not (
+                np.array_equal(np.sort(mon.resids[t4_mask]), np.arange(142, 149))
+                and np.array_equal(np.sort(mon.resids[t7_mask]), np.arange(245, 260))
+            ):
+                continue
+            # Some synthetic chains carry an alpha/beta label but use dummy core residues.
+            if len(set(np.asarray(list(seq))[t7_mask]) - {"X"}) < 3:
+                continue
+            t4 = mon.atom_indices[t4_mask]
+            t7 = mon.atom_indices[t7_mask]
+        vectors[idx] = xyz[t4].mean(axis=0) - xyz[t7].mean(axis=0)
+    return vectors
+
+
 def make_orthonormal_basis(axis_unit: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return right-handed (e1, e2) perpendicular to axis_unit so e1 x e2 = axis_unit."""
     a = axis_unit / np.linalg.norm(axis_unit)
@@ -294,7 +328,7 @@ def _angular_coverage_deg(angles_rad: np.ndarray) -> float:
 def _chain_longitudinal_fragments(
     centroids_nm: np.ndarray,
     *,
-    long_bond_range_nm: tuple[float, float] = (3.3, 4.6),
+    long_bond_range_nm: tuple[float, float] = (2.9, 5.1),
     max_bend_deg: float = 45.0,
 ) -> tuple[list[list[int]], list[int]]:
     """Chain monomers into contiguous longitudinal fragments using distance + collinearity."""
@@ -431,8 +465,21 @@ def _determine_polarity(
     fragments: list[list[int]],
     subunit_types: Sequence[str],
     axis_unit: np.ndarray,
+    monomer_polarity_vectors: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, str]:
-    """Orient axis_unit from minus-end (alpha) to plus-end (beta)."""
+    """Orient axis_unit from the biological minus end to the plus end."""
+    # Vote 0: An internal monomer landmark is independent of where a PF was cut.
+    if monomer_polarity_vectors is not None:
+        vectors = np.asarray(monomer_polarity_vectors, dtype=np.float64)
+        if vectors.shape != centroids_nm.shape:
+            raise ValueError("Monomer polarity vectors must match the shape of the monomer centroids.")
+        projections = vectors[np.isfinite(vectors).all(axis=1)] @ axis_unit
+        if len(projections) >= 2:
+            mean_proj = float(np.mean(projections))
+            sign = np.sign(mean_proj)
+            if abs(mean_proj) >= 0.5 and np.mean(sign * projections > 0) >= 0.8:
+                return sign * axis_unit, "monomer_t7_t4_structure"
+
     # Orient every fragment along current axis_unit first
     ordered_frags: list[list[int]] = []
     for frag in fragments:
@@ -546,13 +593,14 @@ def analyze_stage0_topology(
     centroids_nm: np.ndarray,
     subunit_types: Sequence[Literal["alpha", "beta", "unknown"]],
     *,
-    long_bond_range_nm: tuple[float, float] = (3.3, 4.6),
+    long_bond_range_nm: tuple[float, float] = (2.9, 5.1),
     stagger_window_nm: float = 2.0,
     bridge_tol_nm: float = 0.5,
     radius_prior_nm: tuple[float, float] = (8.0, 15.0),
     target_pf_count: int = 13,
     native_max_inplane_nm: float = 7.0,
     monomer_labels: Optional[Sequence[str]] = None,
+    monomer_polarity_vectors: Optional[np.ndarray] = None,
 ) -> MicrotubuleTopology:
     """Execute Stage 0 Microtubule Integrity Audit and build locked reference topology."""
     pts = np.asarray(centroids_nm, dtype=np.float64)
@@ -571,7 +619,9 @@ def analyze_stage0_topology(
 
     # 2. Consensus axis & polarity (- -> +)
     raw_axis = _consensus_axis_from_fragments(pts, fragments)
-    axis_unit, polarity_source = _determine_polarity(pts, fragments, subunit_types, raw_axis)
+    axis_unit, polarity_source = _determine_polarity(
+        pts, fragments, subunit_types, raw_axis, monomer_polarity_vectors
+    )
     e1, e2 = make_orthonormal_basis(axis_unit)
 
     # Orient all fragments minus -> plus

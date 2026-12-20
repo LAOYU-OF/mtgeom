@@ -46,6 +46,7 @@ class MonomerRecord:
     resnames: list[str]
     all_backbone_count: int
     selected_mask: np.ndarray  # boolean mask over atom_indices after core/CTT selection
+    crr_indices: Optional[np.ndarray] = None
 
 
 @dataclass
@@ -474,7 +475,10 @@ def load_structure(
 
     # Group backbone atoms by monomer group_id
     by_group: dict[int, list[dict]] = {}
+    core_groups = {}
     for a in atoms:
+        if resolution == "CG" and (a["atom_name"] == "BB" or a["atom_name"].startswith("SC")):
+            core_groups.setdefault(a["group_id"], []).append(a)
         if a["atom_name"] == bb_name:
             by_group.setdefault(a["group_id"], []).append(a)
 
@@ -516,6 +520,8 @@ def load_structure(
                 resnames=resnames,
                 all_backbone_count=len(grp),
                 selected_mask=mask,
+                crr_indices=np.asarray([a["atom_idx"] for a in core_groups.get(gid, [])
+                    if 1 <= a["resid"] <= {"alpha":436,"beta":427}.get(sub_type,0)], dtype=int),
             )
         )
 
@@ -612,8 +618,14 @@ class DCDTrajectoryReader:
         out = np.empty((self.n_atoms, 3), dtype=np.float64)
         if self.has_unit_cell:
             marker = struct.pack("<i", 48)
-            if fh.read(4) != marker or len(fh.read(48)) != 48 or fh.read(4) != marker:
+            start, raw_cell, end = fh.read(4), fh.read(48), fh.read(4)
+            if start != marker or len(raw_cell) != 48 or end != marker:
                 raise ValueError(f"Frame {frame_idx} has an invalid DCD unit-cell record.")
+            cell = np.frombuffer(raw_cell, dtype="<f8")
+            lengths, angles = cell[[0, 2, 5]], cell[[1, 3, 4]]
+            self.box_nm = None
+            if np.all(lengths > 0) and (np.allclose(angles, 0) or np.allclose(angles, 90)):
+                self.box_nm = self.unit_provenance.to_nm(lengths)
         size = self.n_atoms * 4
         marker = struct.pack("<i", size)
         for axis in range(3):
@@ -763,6 +775,8 @@ class _MDAnalysisAdapter:
             indices = list(range(start, end, max(1, stride)))
         for fi in indices:
             self.u.trajectory[fi]
+            dims = self.u.dimensions
+            self.box_nm = dims[:3] * .1 if dims is not None and np.allclose(dims[3:],90) else None
             yield fi, self.u.atoms.positions.astype(np.float64) * 0.1
 
 
@@ -783,4 +797,6 @@ class _MDTrajAdapter:
             end = self.n_frames if stop is None else min(stop, self.n_frames)
             indices = list(range(start, end, max(1, stride)))
         for fi in indices:
+            lengths = self.traj.unitcell_lengths
+            self.box_nm = lengths[fi] if lengths is not None and np.allclose(self.traj.unitcell_angles[fi],90) else None
             yield fi, self.traj.xyz[fi].astype(np.float64)

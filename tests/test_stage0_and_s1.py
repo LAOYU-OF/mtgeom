@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 
 from mtgeom import plotting
+from mtgeom.io_readers import _AA3_TO_1, load_structure
 from mtgeom.pipeline import analyze_static
 from mtgeom.synthetic import generate_synthetic_13pf_centroids, write_synthetic_pdb
-from mtgeom.topology import analyze_stage0_topology
+from mtgeom.topology import analyze_stage0_topology, compute_monomer_polarity_vectors
 
 
 def _generate_lefthanded_13_3(
@@ -196,7 +199,7 @@ def test_local_slice_interface_state_and_s1_three_panel_layout(tmp_path: Path, m
     monkeypatch.setattr(plotting, "_save_dual", intercept)
     plotting.plot_s1_ring_map(res, tmp_path / "s1_en", lang="en")
     assert captured["n_axes"] == 4  # 3 ring panels + 1 slim compact footer bar
-    assert captured["n_cb_axes"] == 1  # compact horizontal radial tilt colorbar inside footer
+    assert captured["n_cb_axes"] == 2  # local ILR and radial tilt
     assert captured["footer_height"] <= 0.16
     assert captured["ring_height"] >= 4.0 * captured["footer_height"]
     assert "Parameter Key" not in captured["all_text"]
@@ -204,8 +207,8 @@ def test_local_slice_interface_state_and_s1_three_panel_layout(tmp_path: Path, m
     assert "PF13*" in captured["panel_texts"][1]
     assert "PF13*" in captured["panel_texts"][2]
     assert all("★ Seam" in texts for texts in captured["panel_texts"])
-    assert "e_max" in captured["footer_text"]
-    assert "Q_lat" in captured["footer_text"]
+    assert "e_{\\max}" in captured["footer_text"]
+    assert "ILR" in captured["footer_text"]
     assert "PF13" in captured["footer_text"]
 
     # Also verify Chinese labels render cleanly without errors
@@ -213,3 +216,102 @@ def test_local_slice_interface_state_and_s1_three_panel_layout(tmp_path: Path, m
     files_zh = plotting.plot_s1_ring_map(res, tmp_path / "s1_zh", lang="zh")
     assert Path(files_zh["s1_zh_png"]).exists()
     assert Path(files_zh["s1_zh_pdf"]).exists()
+
+
+def test_monomer_structural_vote_overrides_blunt_cut_pf_ends():
+    pts, subtypes, labels = _generate_lefthanded_13_3(n_monomers_per_pf=18)
+    # Cut the helical lattice with two shared axial planes, then shorten PF13 at its plus end.
+    keep = (pts[:, 2] >= -15.5) & (pts[:, 2] < 8.3)
+    pf13_indices = np.flatnonzero(keep[-18:]) + len(pts) - 18
+    keep[pf13_indices[2:]] = False
+    subtypes = np.array(subtypes)
+    kept_types = [types[mask] for types, mask in zip(subtypes.reshape(13, 18), keep.reshape(13, 18))]
+    votes = Counter(types[0] for types in kept_types if len(types) % 2 == 0)
+    assert votes == {"alpha": 4, "beta": 7}
+
+    pts, subtypes, labels = pts[keep], subtypes[keep], np.array(labels)[keep]
+    inverted = analyze_stage0_topology(pts, subtypes, monomer_labels=labels)
+    assert inverted.axis_unit[2] < 0
+    assert inverted.integrity_report.polarity_source == "sequence_dimer_ends"
+
+    vectors = np.tile([0.0, 0.0, 2.65], (len(pts), 1))
+    vectors[0] = np.nan
+    vectors[1] *= -1
+    correct = analyze_stage0_topology(
+        pts, subtypes, monomer_labels=labels, monomer_polarity_vectors=vectors
+    )
+    report = correct.integrity_report
+    assert correct.axis_unit[2] > 0
+    assert report.polarity_source == "monomer_t7_t4_structure"
+    assert report.seam_interface_id == "PF13-PF01"
+    truncation, = report.truncated_protofilaments
+    assert truncation["pf_id"] == 13
+    assert truncation["n_monomers"] == 2
+    assert truncation["missing_end"] == "plus"
+
+    mixed_signs = vectors.copy()
+    mixed_signs[::2] *= -1
+    for insufficient in (np.full_like(vectors, np.nan), vectors * 0.1, mixed_signs):
+        fallback = analyze_stage0_topology(pts, subtypes, monomer_polarity_vectors=insufficient)
+        assert fallback.integrity_report.polarity_source == "sequence_dimer_ends"
+
+
+@pytest.mark.parametrize(
+    ("atom_name", "subtype", "resid_offset", "motif_start", "motif_length", "motif_edit"),
+    [
+        ("CA", "alpha", 0, 141, 7, None),
+        ("BB", "beta", 500, 139, 7, None),
+        ("BB", "beta", 500, 139, 6, slice(139, 140)),
+        ("CA", "alpha", 0, 141, 7, slice(141, 148)),
+    ],
+)
+def test_monomer_polarity_uses_tubulin_sequence_and_skips_dummy_backbones(
+    tmp_path, atom_name, subtype, resid_offset, motif_start, motif_length, motif_edit
+):
+    # Alpha and beta N-terminal sequences from chains A001/B001 of the 1771 CG topology.
+    sequences = {
+        "alpha": (
+            "MRECISIHVGQAGVQIGNACWELYCLEHGIQPDGQMPSDKTIGGGDDSFNTFFSETGAGKHVPRAVFVDLEPTV"
+            "IDEVRTGTYRQLFHPEQLITGKEDAANNYARGHYTIGKEIIDLVLDRIRKLADQCTGLQGFLVFHSFGGGTGS"
+            "GFTSLLMERLSVDYGKKSKLEFSIYPAPQVSTAVVEPYNSILTTHTTLEHSDCAFMVDNEAIYDICRRNLDIE"
+            "RPTYTNLNRLIGQIVSSITASLRFDGALNVDLTEFQTNLVPYPRIHFPLATYAPVISAEKAYHEQLSVAEITN"
+            "ACFEPANQMVKCDPRHGKYMACCLLYRGDVVPKDVNAAIATIKTKRTIQFVDW"
+        ),
+        "beta": (
+            "MREIVHLQAGQCGNQIGAKFWEVISDEHGIDPTGTYHGDSDLQLERINVYYNEATGGKYVPRAVLVDLEPGTM"
+            "DSVRSGPFGQIFRPDNFVFGQSGAGNNWAKGHYTEGAELVDSVLDVVRKEAESCDCLQGFQLTHSLGGGTGSG"
+            "MGTLLISKIREEYPDRIMNTFSVVPSPKVSDTVVEPYNATLSVHQLVENTDETYCIDNEALYDICFRTLKLTT"
+            "PTYGDLNHLVSATMSGVTTCLRFPGQLNADLRKLAVNMVPFPRLHFFMPGFAPLTSRGSQQYRALTVPELTQQ"
+            "MFDAKNMMAACDPRHGRYLTVAAVFRGRMSMKEVDEQMLNVQNKNSSYFVEW"
+        ),
+    }
+    seq = list(sequences[subtype])
+    if motif_length == 6:
+        del seq[motif_edit]
+    elif motif_edit is not None:
+        seq[motif_edit] = "AAAAAAA"
+
+    pdb = write_synthetic_pdb(
+        tmp_path / "monomers.pdb", np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 4.0]]),
+        [subtype, subtype], atoms_per_monomer=len(seq), atom_name=atom_name,
+    )
+    struct = load_structure(pdb, length_unit="A")
+    real, dummy = struct.monomers
+    aa1_to_3 = {one: three for three, one in _AA3_TO_1.items()}
+    real = replace(real, resids=real.resids + resid_offset, resnames=[aa1_to_3[aa] for aa in seq])
+    struct = replace(struct, monomers=[real, dummy])
+    coords = struct.coords_nm.copy()
+    coords[real.atom_indices] = 0.0
+    coords[real.atom_indices[motif_start:motif_start + motif_length]] = [1.0, -2.5, 3.0]
+    coords[real.atom_indices[motif_start + 103:motif_start + 118]] = [2.0, 1.0, 4.0]
+    vectors = compute_monomer_polarity_vectors(struct, coords_nm=coords)
+    np.testing.assert_allclose(vectors[0], [-1.0, -3.5, -1.0])
+    assert np.isnan(vectors[1]).all()
+
+    # Partial chains cannot vote when the T7/H8 landmark is incomplete.
+    partial_length = motif_start + 117
+    partial = replace(
+        real, atom_indices=real.atom_indices[:partial_length],
+        resids=real.resids[:partial_length], resnames=real.resnames[:partial_length],
+    )
+    assert np.isnan(compute_monomer_polarity_vectors(replace(struct, monomers=[partial]))).all()

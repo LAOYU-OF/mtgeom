@@ -1,6 +1,6 @@
 # `mtgeom` v0.6.3 Complete User Tutorial
 
-This tutorial walks through every core workflow in `mtgeom`: single static structures, `--ref` endpoint comparisons, MD trajectories (`DCD`/`XTC`), incomplete microtubules & de novo cross-gap closure, multi-run comparisons, output table schemas, figure interpretation, and troubleshooting.
+This tutorial walks through every core workflow in `mtgeom`: single static structures, `--ref` endpoint comparisons, MD trajectories (`DCD`/`XTC`), incomplete microtubules & de novo cross-gap closure, output table schemas, figure interpretation, and troubleshooting.
 
 ---
 
@@ -10,11 +10,10 @@ This tutorial walks through every core workflow in `mtgeom`: single static struc
 3. [Scenario 2: Comparing Two Structures (`--ref`)](#3-scenario-2-comparing-two-structures---ref)
 4. [Scenario 3: Analyzing an MD Trajectory (`PDB + DCD` or `GRO + XTC`)](#4-scenario-3-analyzing-an-md-trajectory)
 5. [Scenario 4: Incomplete Microtubules (Missing PFs, Truncated PFs, Vacancies, Partial Arcs)](#5-scenario-4-incomplete-microtubules)
-6. [Scenario 5: Multi-Run Comparison (`Figure C1`)](#6-scenario-5-multi-run-comparison-figure-c1)
-7. [Output Directory & Three-Layer Data Schema](#7-output-directory--three-layer-data-schema)
-8. [Reading the 6 Publication Figures (`S1–C1`)](#8-reading-the-6-publication-figures-s1c1)
-9. [Complete CLI Reference](#9-complete-cli-reference)
-10. [Troubleshooting & FAQ](#10-troubleshooting--faq)
+6. [Output Directory & Three-Layer Data Schema](#6-output-directory--three-layer-data-schema)
+7. [Reading the five figures](#7-reading-the-five-figures)
+8. [Complete CLI Reference](#8-complete-cli-reference)
+9. [Troubleshooting & FAQ](#9-troubleshooting--faq)
 
 ---
 
@@ -26,7 +25,6 @@ cd mtgeom
 pip install -e .
 pytest -v tests
 ```
-You should see `27 passed` (covering acceptance, Stage 0/S1, and plotting/geometry suites). To run a self-contained demo with synthetic data:
 ```bash
 python examples/run_synthetic_demo.py
 ```
@@ -122,38 +120,7 @@ mtgeom analyze continuous_view.pdb \
 
 ---
 
-## 6. Scenario 5: Multi-Run Comparison (`Figure C1`)
-
-To compare multiple simulation conditions side-by-side (e.g., stable control vs. PF13 `+end`-deleted tube vs. B-lattice crack):
-
-```python
-from mtgeom.pipeline import analyze_trajectory
-from mtgeom.plotting import plot_c1_multi_run_comparison
-
-runs = []
-for label, pdb, dcd in [
-    ("G24 (PF13 +end del)", "g24/top.pdb", "g24/traj.dcd"),
-    ("G25 (Control)", "g25/top.pdb", "g25/traj.dcd"),
-]:
-    res = analyze_trajectory(
-        pdb, dcd,
-        traj_length_unit="A",
-        ref_window=None,  # Pure physical gating; pass (start, end) only for unrestrained ref windows
-        stride=10,
-        selection_mode="core",
-        out_dir=f"out/{label}",
-        make_plots=True,
-    )
-    runs.append((label, res))
-
-# Generates out/fig_C1_comparison.png and .pdf (last 20% common window by default,
-# or pass time_window_ns=(80.0, 100.0) explicitly)
-plot_c1_multi_run_comparison(runs, "out/fig_C1_comparison")
-```
-
----
-
-## 7. Output Directory & Three-Layer Data Schema
+## 6. Output Directory & Three-Layer Data Schema
 
 Every run creates a clean three-layer hierarchy in `--out`:
 
@@ -172,55 +139,22 @@ Every run creates a clean three-layer hierarchy in `--out`:
 - `graph_components.csv`: detached fragment lifecycle history (component ID, onset/reattachment frames, size, monomer indices, classification as `monomer`/`dimer`/`oligomer`).
 
 ### Optional Visual Outputs
-- `figures/`: `PNG` (`300 DPI`) + editable vector `PDF` (or `SVG`) for `S1`, `S2`, `T1`, `T2`, `T3` (plus `C1` via `plot_c1_multi_run_comparison`).
+- `figures/`: `PNG` (`300 DPI`) + editable vector `PDF` (or `SVG`) for `S1`, `S2`, `T1`, `T2`, `T3`.
 - `chimerax/` contains four `.bild` files and `visualize.cxc` with 3D PF labels. A trajectory export also includes `overlay_frame.dcd`, which supplies the last analyzed coordinates to the scene.
 
 ---
 
-## 8. Reading the 6 Publication Figures (`S1–C1`)
+## 7. Reading the five figures
 
-All figures follow unified publication conventions: white background, clean spines, colorblind-safe palettes (`RdBu_r` for signed angles/radial shifts, `YlOrRd` for gap opening, `magma` for $Q_{\text{lat}}$, emerald for de novo closure $C_{\text{new}}$), diagonal hatching for missing/truncated sections, bilingual labels (`--lang en|zh`), and **`★ Seam` pinned at 12 o'clock (`S1`) or Row 1 (`S2`/`T2`)** for effortless cross-run comparison.
+- S1 shows radial tilt and local interface loss rate on three sections.
+- S2 retains axial Q and the two projections, without cyan boxes.
+- T1 shows raw interface loss rate with synced total contact strength `T`, shaft curvature, flattening and tip angles.
+- T2 is one interface-by-time ILR heatmap (`0%` centered, red = loss / blue = gain) with the seam first.
+- T3 shows tip flaring, radial displacement and final flaring angles.
 
-- **`S1` (3-Slice Cross-Section Ring Map)**:
-  - Displays 3 representative local-PTF cross-sections (`Minus end`, `Middle`, `Plus end`) with the canonical **`★ Seam`** pinned at 12 o'clock, fitted PTF ellipse vs. user reference circle, per-PF radial deviation, warning/separated interface links, and a compact footer card.
-  - Truncated or deleted PF slots are shown explicitly as dashed hollow gray placeholders (`PF13*` for truncated ends, `PF08×` for deleted PFs).
-  - When flanking PFs across a gap form de novo contacts, an **emerald dash-dot link** connects them directly on the affected cross-section(s).
+See [interface loss rate definitions](CONTACT_RETENTION.md) for the first-frame denominator and bead selection.
 
-- **`S2` (Orthogonal 3D Views & Continuous Axial $Q_{\text{lat}}(z)$ Map)**:
-  - **Left half**: dual orthogonal upright 3D geometric views (**`0° Front`** facing the `★ Seam` + **`90° Side`**) following solid-geometry hidden-line conventions (**solid** front hemisphere, **dashed** back hemisphere, **dotted** missing/truncated spans), monomer spheres colored by radial shift $\Delta R = R - R_0$, crimson lateral crack bars, and emerald 3D de novo closure bridges.
-  - **Right half**: bead-level Gaussian-kernel continuous $Q_{\text{lat}}(z)$ heatmap on a clean white background (never bridging across missing gaps), with diagonal hatching over missing/truncated axial spans, crisp cyan outlines around separated spans, and a cleanly separated bottom emerald **$C_{\text{new}}(z)$ closure ribbon** whenever de novo cross-gap closure is active.
-
-- **`T1` (Merged Event Timeline & 4-Panel Trajectory Overview)**:
-  - **Top strip**: Gantt-style merged event timeline (1 clean row per active interface, sorted by earliest onset) showing solid coral **separated duration** bars and an optional bottom emerald **de novo closure** bar. In the default `ref_window=None` mode, no gray reference band is drawn; when an explicit `--ref-window` is supplied, the reference window band and BH-FDR title are shown.
-  - **4 shared-time panels** (translucent raw frames + bold smoothed trend, unified `(L)`/`(R)` legends):
-    1. Global mean $\bar{Q}_{\text{lat}}$ (L) & frame-wise maximum native lateral separation $\max \Delta d_\perp$ (R);
-    2. $\mathrm{RMSD}_{\text{ref}}$ (L) & whole-shaft bending curvature $|\vec{\kappa}_{\text{shaft}}|$ (R);
-    3. Local-PTF cross-sectional flattening $e_{\max}$ & $e_{\text{mean}}$;
-    4. Plus-end outward flaring $\theta_{\text{tip,max}}$ & $\theta_{\text{tip,mean}}$.
-  - External literature threshold lines (`0.15`, `0.222` Brazier, `12°`, `20°`) are off by default (`show_reference_lines=False`) and can be enabled via Python API when desired.
-
-- **`T2` (Interface × Time Kymograph + Linked Cross-Gap Closure Strip)**:
-  - Wide 3-column layout with **`★ PF13-PF01`** pinned at Row 1 in bold gold:
-    - **Left**: `Max Δd_perp (nm)` (`YlOrRd`, `0 → 2.0 nm`);
-    - **Middle**: `Min Q_lat` (`magma`, `0 → 1.0`) overlaid with **crisp cyan outlines** marking frames where an identical monomer pair simultaneously satisfies both lateral separation criteria ($\Delta d_\perp \ge \text{threshold}$ and $Q_{\text{lat}} < 0.10$);
-    - **Right**: quantitative `Peak (nm)` horizontal bar chart with exact numeric labels (vermilion for interfaces that reached separation; muted slate for intact interfaces).
-  - For defective systems with tracked cross-gap closure, a time-aligned **bottom emerald closure strip** automatically displays minimum cross-gap width **$W_{\text{open}}(t)$**, normalized closure **$C_{\text{new}}(t)$**, and **`Peak C_new`** (omitted cleanly on intact 13-PF tubes).
-
-- **`T3` (Protofilament × Time Flaring & Radial Shift Kymograph)**:
-  - Wide 3-column layout harmonized with `T2` across canonical `PF01–PF13` (amber **`★`** marks the Seam-flanking protofilaments `PF01` and `PF13`):
-    - **Left**: zero-centered `RdBu_r` plus-end flaring $\theta_{\text{tip}}(t)$ (`deg`);
-    - **Middle**: zero-centered `RdBu_r` plus-end radial shift $\Delta R_{\text{plus}}(t)$ (`nm`, referenced to $t=0$);
-    - **Right**: bidirectional **`Final θ_tip (deg)`** horizontal bar chart (vermilion outward, steel blue inward) with exact signed numeric labels.
-  - Truncated `+end` or completely deleted protofilaments are cleanly masked with diagonal hatching (**`missing +end`** / **`missing PF`**) and **`N/A`** on the right bar panel.
-
-- **`C1` (Multi-Run Structural Comparison — $2 \times 2$ Layout)**:
-  - Focuses exclusively on the two highest-contrast mechanistic structural metrics: **cross-sectional flattening (`e_max`)** (left column) and **plus-end outward flaring (`θ_tip max`)** (right column), with a shared horizontal legend at top.
-  - **Top row**: overlaid smoothed time-series curves (plus translucent raw traces) with a pale ice-blue **`Window`** shaded band (default = last 20% of the common physical time span; customizable via `time_window_ns=(start, end)`).
-  - **Bottom row**: directly aligned window-summary bar charts with explicit **`mean ± SD`** labels above every finite bar (representing **time-weighted mean ± within-run temporal SD**, including `± 0.0` when `SD = 0`, and `N/A` without zero bars when unavailable).
-
----
-
-## 9. Complete CLI Reference
+## 8. Complete CLI Reference
 
 ```text
 mtgeom analyze TOPOLOGY --out DIR [options]
@@ -265,7 +199,7 @@ Output:
 
 ---
 
-## 10. Troubleshooting & FAQ
+## 9. Troubleshooting & FAQ
 
 **Q1: `UnitAmbiguityError: DCD file '...' does not carry verified length unit metadata`**
 - **Fix**: Pass `--traj-length-unit A` (most common for NAMD, CHARMM, VMD, MDAnalysis, and GROMACS-to-DCD conversions) or `--traj-length-unit nm` if your exporter wrote nanometers.

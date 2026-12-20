@@ -1,14 +1,16 @@
-# `mtgeom` — Microtubule 3D Geometry, Integrity & Instability Analysis (v0.6.3)
+# `mtgeom` — Microtubule 3D Geometry, Integrity & Interface Loss Rate (v0.6.4)
 
 [English](README.md) | [简体中文](README_zh.md)
 
-**`mtgeom`** is a biophysically grounded Python package, command-line tool, and **UCSF ChimeraX plugin** for quantitative 3D analysis of microtubule (MT) protofilament geometry, structural integrity, and disassembly dynamics.
+> **Release Focus Notice (v0.6.4):** Development is currently focused on the **UCSF ChimeraX plugin (`ChimeraX-mtgeom`)**. Standalone Python package & CLI maintenance and downloads are **temporarily paused / closed** (the Python `.whl` download has been removed from GitHub Releases). Please use the self-contained ChimeraX plugin below.
+
+**`mtgeom`** is a biophysically grounded tool for quantitative 3D analysis of microtubule (MT) protofilament geometry, structural integrity, interface loss rate (ILR), and disassembly dynamics, delivered as a native **UCSF ChimeraX plugin**.
 
 It natively supports **static structures** (`PDB`, `mmCIF`, `GRO`) and **MD trajectories** (`DCD`, `XTC`), works seamlessly across **all-atom (`CA`)** and **Martini coarse-grained (`BB`)** representations, and handles **both intact 13-protofilament microtubules and incomplete lattices** (missing protofilaments, truncated protofilaments, internal monomer vacancies, partial arcs `< 180°`, and tapered ends).
 
 ---
 
-## Key Capabilities (v0.6.3)
+## Key Capabilities (v0.6.4)
 
 | Capability | Design & Biophysical Rationale |
 |---|---|
@@ -21,34 +23,23 @@ It natively supports **static structures** (`PDB`, `mmCIF`, `GRO`) and **MD traj
 | **Dynamic Connectivity Graph $G(t)=(V,E(t))$** | Distinguishes local interface opening (`N_lattice_attached_abnormal`) from true detachment from the anchored main lattice (`N_detached`, `N_detached_monomer`, `N_detached_dimer`, `N_detached_oligomer`, plus fragment lifecycle tracking). |
 | **Event Detection & Optional Reference Window** | Default `ref_window=None` applies pure physical dual-threshold + `≥ 1.0 ns` persistence gating (avoiding biased variance estimates from position-restrained NVT/NPT phases). Passing explicit `--ref-window START:END` enables full stationarity checks, Geyer ACF/$\tau_{\text{corr}}$ block averaging, BH-FDR ($q < 0.05$) / BY testing, and $t_{\text{onset}}$ confidence intervals. |
 | **User-Reference-Only Baseline Policy** | Never imposes hardcoded personal models or synthetic ideal lattices. Baselines are extracted strictly from the user's `--ref` structure, trajectory reference frame/window, or standalone `self_structure_only` pure geometry, with 11-field metadata provenance. |
-| **6 Publication Figures + ChimeraX 3D Plugin** | Exports upgraded bilingual (`en`/`zh`) `S1`–`C1` (`300 DPI PNG` + editable vector `PDF`, `★ Seam` pinned at 12 o'clock / Row 1): `S1` 3-slice PTF ring map with closure links, `S2` orthogonal hidden-line 3D views + continuous $Q_{\text{lat}}(z)$ & $C_{\text{new}}(z)$, `T1` merged Gantt + 4-panel overview, `T2` interface kymograph with cyan same-pair separation outlines & linked closure strip, `T3` PF flaring/$\Delta R_{\text{plus}}$ kymograph with bidirectional `Final θ_tip`, and `C1` $2\times 2$ `e_max` & `θ_tip max` comparison — plus an interactive **UCSF ChimeraX 1.6+ / 1.10 plugin** with live trajectory sync and 5 toggleable 3D layers (including PF labels). |
+| **Interface Loss Rate (ILR) & Five Figures** | Martini core BB+SC ($\alpha$ 1–436, $\beta$ 1–427) interface loss rate `ILR(t) = (1 - T(t)/T(0)) × 100%` relative to Frame 1 / reference (0% baseline, positive/red = loss, negative/blue = tightening/gain), integrated directly into ChimeraX live analysis, static+ref comparison, Summary Card, Interfaces table, and 5 figures (`S1` local ILR & radial tilt, `S2` axial `Q`, `T1` 4 raw whole-tube panels with synced ILR + `T` dual axis and no RMSD, `T2` per-interface `RdBu_r` ILR heatmap centered at 0%, `T3` plus-end flaring & radial shift). [ILR definition](docs/CONTACT_RETENTION.md) |
 
 ---
 
 ## Installation
 
-### Option A: UCSF ChimeraX Plugin (Recommended for Interactive 3D Inspection)
-Download `chimerax_mtgeom-0.6.3-py3-none-any.whl` from the [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) page (pure Python, self-contained — no external `mtgeom` install needed!), then either:
+### UCSF ChimeraX Plugin (Active & Recommended)
+Download `chimerax_mtgeom-0.6.4-py3-none-any.whl` from the [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) page (pure Python, self-contained — no external `mtgeom` or Python install needed!), then either:
 - **Drag and drop** the `.whl` file directly into the UCSF ChimeraX window, **or**
 - Run in the ChimeraX command line:
   ```text
-  toolshed install "/path/to/chimerax_mtgeom-0.6.3-py3-none-any.whl"
+  toolshed install "/path/to/chimerax_mtgeom-0.6.4-py3-none-any.whl" reinstall true
   ```
 Then open **`Tools → Structure Analysis → mtgeom`** or run `mtgeom analyze #1`. See [`docs/CHIMERAX_GUIDE.md`](docs/CHIMERAX_GUIDE.md) for the complete GUI & command guide.
 
-### Option B: Python Package & CLI (`pip`)
-Requires Python `>= 3.10`, `numpy`, `scipy`, and `matplotlib` (no MDAnalysis/MDTraj required for `PDB`, `mmCIF`, `GRO`, and `DCD`; optional `mdtraj`/`MDAnalysis` enables `XTC`/`TRR`).
-
-```bash
-git clone https://github.com/LAOYU-OF/mtgeom.git
-cd mtgeom
-pip install -e .
-```
-
-Verify installation with the built-in test suite (`27` tests across acceptance, Stage 0/S1, and plotting/geometry suites):
-```bash
-pytest -v tests
-```
+### Standalone Python Package & CLI (Temporarily Paused)
+Standalone Python package & CLI updates and downloads are **temporarily paused / closed** while we focus exclusively on stabilizing and polishing the UCSF ChimeraX plugin. Previous Python wheel downloads have been removed from GitHub Releases and will be reconsidered in a future update.
 
 ---
 
@@ -91,7 +82,6 @@ mtgeom analyze topology.pdb \
 ### 3. Python API Usage
 ```python
 from mtgeom.pipeline import analyze_static, analyze_trajectory
-from mtgeom.plotting import plot_c1_multi_run_comparison
 
 # Analyze a trajectory (ref_window=None default uses pure physical dual-threshold + persistence gating)
 res = analyze_trajectory(
@@ -115,7 +105,7 @@ print(res.summary_dict["summary_card_final"])
 
 | Document | Description |
 |---|---|
-| [**Complete User Tutorial (`docs/TUTORIAL.md`)**](docs/TUTORIAL.md) | Step-by-step workflows for static structures, `--ref` comparisons, MD trajectories, incomplete MTs, multi-run comparison, output schemas, figure interpretation, and FAQ. |
+| [**Complete User Tutorial (`docs/TUTORIAL.md`)**](docs/TUTORIAL.md) | Step-by-step workflows for static structures, `--ref` comparisons, MD trajectories, incomplete MTs, output schemas, figure interpretation, and FAQ. |
 | [**UCSF ChimeraX Guide (`docs/CHIMERAX_GUIDE.md`)**](docs/CHIMERAX_GUIDE.md) | Plugin installation, interactive GUI walkthrough, live trajectory sync, `mtgeom analyze` command reference, and offline `.cxc`/`.bild` usage. |
 | [**Metrics, Theory & Provenance (`docs/METRICS_AND_THEORY.md`)**](docs/METRICS_AND_THEORY.md) | Complete mathematical definitions (Stage 0, A–E metrics, PTF, curvature decoupling, AA/CG $Q$, dynamic graph $G(t)$, BH-FDR/BY event statistics) and T1/T2/T3 parameter provenance table. |
 | [**中文说明 (`README_zh.md`)**](README_zh.md) | 完整中文简介、安装说明与快速上手指南。 |
@@ -134,7 +124,7 @@ mtgeom/
 │   ├── geometry.py             # A–E metrics, PTF cross-sections, curvature decoupling & Q bank
 │   ├── graph.py                # Dynamic connectivity graph G(t) & fragment lifecycle tracker
 │   ├── events.py               # Stationarity, ACF/tau_corr, block averaging & BH-FDR/BY events
-│   ├── plotting.py             # 6 publication figures (S1, S2, T1, T2, T3, C1)
+│   ├── plotting.py             # 5 publication figures (S1, S2, T1, T2, T3)
 │   ├── chimerax_export.py      # BILD geometry and CXC export with PF labels
 │   ├── pipeline.py             # High-level static & trajectory orchestration + CSV/JSON output
 │   ├── cli.py                  # `mtgeom analyze` command-line interface

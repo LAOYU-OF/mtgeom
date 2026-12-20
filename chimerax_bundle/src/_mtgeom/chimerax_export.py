@@ -2,7 +2,7 @@
 
 Generates 4 independent toggleable ChimeraX layers (in Angstroms, since ChimeraX PDB/BILD uses Å):
 1. MT_Axis.bild          (central axis cylinder + plus-end arrow + optional golden bend arrow)
-2. PF_Lines.bild         (SVD fitted protofilament lines color-coded by radial tilt RdBu_r)
+2. PF_Lines.bild         (protofilament curves color-coded by radial tilt RdBu_r)
 3. Interface_Links.bild  (amber warning / red separated lateral links only; intact hidden)
 4. Reference_Overlay.bild (reference circles; hidden by default)
 `visualize.cxc` adds the PF_Labels layer and defines 3 preset views:
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import numpy as np
+from . import __version__
 from .io_readers import write_dcd
 from .topology import make_orthonormal_basis
 
@@ -67,14 +68,20 @@ def export_chimerax_overlay(
     out_dir: str | Path,
     *,
     frame_position: int = -1,
+    snapshot_coords_nm: np.ndarray | None = None,
 ) -> dict[str, str]:
-    """Export four BILD layers and a ChimeraX script with a fifth label layer."""
+    """Export BILD layers, labels and a DCD matching the topology opened by the script.
+
+    Adapters that analyze a subset of atoms can supply the full snapshot separately.
+    """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     fr = result.frame_results[frame_position]
     trajectory = result.mode == "trajectory"
-    if trajectory and (fr is not result.frame_results[-1] or result.final_coords_nm is None):
+    if snapshot_coords_nm is None:
+        snapshot_coords_nm = result.final_coords_nm
+    if trajectory and (fr is not result.frame_results[-1] or snapshot_coords_nm is None):
         raise ValueError("ChimeraX trajectory export requires the coordinates of the last analyzed frame.")
     topo = result.topology
     # Internal coordinates are nm; ChimeraX BILD coordinates are Angstroms (x10)
@@ -95,14 +102,20 @@ def export_chimerax_overlay(
     p_minus = (origin + z_min * axis) * S
     p_plus_shaft = (origin + (z_max - 1.5) * axis) * S
     p_plus_tip = (origin + (z_max + 1.0) * axis) * S
-    axis_lines = [
-        ".transparency 0.2",
-        ".color 0.122 0.353 0.600",
-        f".cylinder {p_minus[0]:.3f} {p_minus[1]:.3f} {p_minus[2]:.3f} "
-        f"{p_plus_shaft[0]:.3f} {p_plus_shaft[1]:.3f} {p_plus_shaft[2]:.3f} 3.5",
-        f".cone {p_plus_shaft[0]:.3f} {p_plus_shaft[1]:.3f} {p_plus_shaft[2]:.3f} "
-        f"{p_plus_tip[0]:.3f} {p_plus_tip[1]:.3f} {p_plus_tip[2]:.3f} 6.5",
-    ]
+    axis_lines = [".transparency 0.2", ".color 0.122 0.353 0.600"]
+    centerline = np.asarray(getattr(fr, "centerline_points_nm", []) or [], dtype=float)
+    if len(centerline) >= 2:
+        centerline = centerline * S
+        for p0, p1 in zip(centerline[:-1], centerline[1:]):
+            axis_lines.append(f".cylinder {p0[0]:.3f} {p0[1]:.3f} {p0[2]:.3f} {p1[0]:.3f} {p1[1]:.3f} {p1[2]:.3f} 3.5")
+        tangent = centerline[-1] - centerline[-2]
+        norm = np.linalg.norm(tangent)
+        if norm > 0:
+            p_plus_shaft = centerline[-1]
+            p_plus_tip = p_plus_shaft + 25.0 * tangent / norm
+    else:
+        axis_lines.append(f".cylinder {p_minus[0]:.3f} {p_minus[1]:.3f} {p_minus[2]:.3f} {p_plus_shaft[0]:.3f} {p_plus_shaft[1]:.3f} {p_plus_shaft[2]:.3f} 3.5")
+    axis_lines.append(f".cone {p_plus_shaft[0]:.3f} {p_plus_shaft[1]:.3f} {p_plus_shaft[2]:.3f} {p_plus_tip[0]:.3f} {p_plus_tip[1]:.3f} {p_plus_tip[2]:.3f} 6.5")
     cd = fr.curvature_decomposition
     if cd.get("available") and np.isfinite(cd["kappa_shaft_mag_nm_inv"]) and cd["kappa_shaft_mag_nm_inv"] > 0.002:
         kv = cd["kappa_shaft_vec_nm_inv"]
@@ -124,12 +137,16 @@ def export_chimerax_overlay(
     pf_lines = [".transparency 0.0"]
     for pm in fr.pf_metrics:
         r, g, b = _rdbu_rgb(pm["theta_rad_deg"])
-        p0 = np.array(pm["line_start_nm"]) * S
-        p1 = np.array(pm["line_end_nm"]) * S
         pf_lines.append(f".color {r:.3f} {g:.3f} {b:.3f}")
-        pf_lines.append(
-            f".cylinder {p0[0]:.3f} {p0[1]:.3f} {p0[2]:.3f} {p1[0]:.3f} {p1[1]:.3f} {p1[2]:.3f} 2.2"
-        )
+        segments = pm.get("curve_segments_nm")
+        if segments is None:
+            segments = [[pm["line_start_nm"], pm["line_end_nm"]]]
+        for segment in segments:
+            points = np.asarray(segment, dtype=float) * S
+            for p0, p1 in zip(points[:-1], points[1:]):
+                pf_lines.append(f".cylinder {p0[0]:.3f} {p0[1]:.3f} {p0[2]:.3f} {p1[0]:.3f} {p1[1]:.3f} {p1[2]:.3f} 2.2")
+            for p in points[1:-1]:
+                pf_lines.append(f".sphere {p[0]:.3f} {p[1]:.3f} {p[2]:.3f} 2.2")
     pf_path = out / "PF_Lines.bild"
     pf_path.write_text("\n".join(pf_lines) + "\n", encoding="utf-8")
 
@@ -191,14 +208,17 @@ def export_chimerax_overlay(
     ref_path.write_text("\n".join(ref_lines) + "\n", encoding="utf-8")
 
     # The script opens in a clean ChimeraX session, starting with model #1.
-    src_struct = Path(result.structure.source_path).resolve().as_posix()
+    try:
+        src_struct = Path(result.structure.source_path).resolve().as_posix()
+    except OSError:
+        src_struct = str(result.structure.source_path).replace("\\", "/")
     cxc_lines = [
-        f"# mtgeom v6.1 ChimeraX 3D overlay (frame_idx={fr.frame_idx}, time_ns={fr.time_ns:.3f})",
+        f"# mtgeom v{__version__} ChimeraX 3D overlay (frame_idx={fr.frame_idx}, time_ns={fr.time_ns:.3f})",
         f'open "{src_struct}"',
     ]
     snapshot = None
     if trajectory:
-        snapshot = write_dcd(out / "overlay_frame.dcd", [result.final_coords_nm * S])
+        snapshot = write_dcd(out / "overlay_frame.dcd", [snapshot_coords_nm * S])
         cxc_lines.extend([
             f'open "{snapshot.name}" format dcd structureModel #1 slider false',
             "coordset #1 1",

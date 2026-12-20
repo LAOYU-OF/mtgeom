@@ -1,4 +1,4 @@
-"""Interactive ChimeraX 1.10 Side-Pane Inspector for `mtgeom` v6.1.
+"""Interactive ChimeraX side-pane inspector for mtgeom.
 
 Features:
 - Automatic detection of both `AtomicStructure` and coarse-grained `Structure` (`atomic false`).
@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import sys
 import numpy as np
+
+from ._mtgeom import __version__
 
 try:
     from chimerax.core.tools import ToolInstance  # type: ignore
@@ -94,7 +97,7 @@ class MtgeomTool(ToolInstance):
         root.setSpacing(6)
 
         # --- Controls Group ---
-        ctrl_box = QGroupBox("mtgeom v6.1 Controls")
+        ctrl_box = QGroupBox(f"mtgeom v{__version__} Controls")
         form = QFormLayout()
 
         model_row = QHBoxLayout()
@@ -148,10 +151,11 @@ class MtgeomTool(ToolInstance):
         act_row.addWidget(self.live_cb)
         form.addRow(act_row)
 
-        self.export_btn = QPushButton("Export Full Trajectory (CSV + 6 Plots)...")
+        self.export_btn = QPushButton("Export Full Trajectory (CSV + Plots)...")
         self.export_btn.setToolTip(
-            "Analyze all frames of the open trajectory (or single structure) and export CSV/JSON tables, "
-            "publication PNG/PDF figures (S1/S2/T1/T2/T3), and ChimeraX .cxc/.bild scripts."
+            "Export CSV/JSON tables and S1/S2 figures for the final analyzed frame. "
+            "T1/T2/T3 are also generated when two or more frames are analyzed. "
+            "Figures include PNG and PDF or SVG. ChimeraX scripts are optional."
         )
         self.export_btn.clicked.connect(self._on_export_dialog)
         form.addRow(self.export_btn)
@@ -209,8 +213,8 @@ class MtgeomTool(ToolInstance):
         self.pf_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         tabs.addTab(self.pf_table, "Protofilaments")
 
-        self.ifc_table = QTableWidget(0, 5)
-        self.ifc_table.setHorizontalHeaderLabels(["Interface", "Kind", "Max Δd (nm)", "Min Q", "Status"])
+        self.ifc_table = QTableWidget(0, 6)
+        self.ifc_table.setHorizontalHeaderLabels(["Interface", "Kind", "ILR (%)", "Max Δd (nm)", "Min Q", "Status"])
         self.ifc_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         tabs.addTab(self.ifc_table, "Interfaces (Seam top)")
         root.addWidget(tabs, 1)
@@ -317,17 +321,42 @@ class MtgeomTool(ToolInstance):
 
         if mode == "fit":
             run(self.session, "view")
-        elif mode == "ring":
+            return
+
+        if self._last_result is not None and mode in ("ring", "side"):
             from chimerax.geometry import orthonormal_frame  # type: ignore
 
-            labels = self._layer_models.get("PF_Labels")
-            if self._last_result is not None and self._is_model_alive(labels):
-                axis = self._last_result.frame_results[-1].axis_unit
+            anchor_model = self._resolve_model(self.model_combo.currentData())
+            if not self._is_model_alive(anchor_model):
+                anchor_model = self._layer_models.get("PF_Labels")
+            if self._is_model_alive(anchor_model):
+                fr = self._last_result.frame_results[-1]
+                topo = self._last_result.topology
+                axis = np.asarray(fr.axis_unit, dtype=np.float64)
+                axis /= np.linalg.norm(axis) + 1e-12
+                e1 = np.asarray(fr.basis_e1, dtype=np.float64) if fr.basis_e1 is not None else np.asarray(topo.basis_e1, dtype=np.float64)
+                e2 = np.asarray(fr.basis_e2, dtype=np.float64) if fr.basis_e2 is not None else np.asarray(topo.basis_e2, dtype=np.float64)
+                ref_seam_az = getattr(topo, "ref_seam_azimuth_rad", None)
+                if ref_seam_az is not None:
+                    u_front = np.cos(float(ref_seam_az)) * e1 + np.sin(float(ref_seam_az)) * e2
+                else:
+                    u_front = e1.copy()
+                u_front -= np.dot(u_front, axis) * axis
+                u_front /= np.linalg.norm(u_front) + 1e-12
+
+                scene_pos = anchor_model.scene_position
+                scene_axis = scene_pos.transform_vector(axis)
+                scene_front = scene_pos.transform_vector(u_front)
                 view = self.session.main_view
-                view.camera.position = orthonormal_frame(
-                    labels.scene_position.transform_vector(axis),
-                    origin=view.camera.position.origin(),
-                )
+                origin = view.camera.position.origin()
+                if mode == "ring":
+                    view.camera.position = orthonormal_frame(scene_axis, ydir=scene_front, origin=origin)
+                else:
+                    view.camera.position = orthonormal_frame(scene_front, ydir=scene_axis, origin=origin)
+                run(self.session, "view")
+                return
+
+        if mode == "ring":
             run(self.session, "view")
         elif mode == "side":
             run(self.session, "turn x 90; view")
@@ -423,7 +452,7 @@ class MtgeomTool(ToolInstance):
 
     def _on_export_dialog(self):
         """Open export settings dialog and export full trajectory CSV/JSON + publication plots."""
-        from .cmd import export_chimerax_full_trajectory
+        from .cmd import ExportCancelledError, export_chimerax_full_trajectory
 
         model = self._resolve_model(self.model_combo.currentData())
         if model is None:
@@ -440,15 +469,16 @@ class MtgeomTool(ToolInstance):
         num_cs = int(getattr(model, "num_coordsets", 1))
         src_file = getattr(model, "filename", None)
         base_dir = Path(src_file).parent if src_file else Path.home()
-        default_out = base_dir / f"mtgeom_export_{Path(model.name).stem}"
+        safe_stem = re.sub(r'[<>:"/\\|?*]+', "_", Path(model.name).stem).strip(" ._") or "microtubule"
+        default_out = base_dir / f"mtgeom_export_{safe_stem}"
 
-        # Auto-detect timeline file next to the structure if present
         detected_tl = ""
-        for cand in ("continuous_timeline.tsv", "frame_times.csv", "timeline.tsv"):
-            p = base_dir / cand
-            if p.exists():
-                detected_tl = str(p)
-                break
+        if src_file:
+            for filename in ("continuous_timeline.tsv", "frame_times.csv", "timeline.tsv"):
+                candidate = base_dir / filename
+                if candidate.is_file():
+                    detected_tl = str(candidate)
+                    break
 
         dlg = self._QDialog(self.tool_window.ui_area)
         dlg.setWindowTitle(f"Export Full Analysis — {model.name} ({num_cs} frame{'s' if num_cs > 1 else ''})")
@@ -472,8 +502,8 @@ class MtgeomTool(ToolInstance):
         stride_spin.setEnabled(num_cs > 1)
         form.addRow("Frame Stride:", stride_spin)
 
-        rw_edit = self._QLineEdit("0.0:2.0" if num_cs > 1 else "")
-        rw_edit.setPlaceholderText("start:end in ns (e.g. 0.0:2.0, blank = auto first 20%)")
+        rw_edit = self._QLineEdit("")
+        rw_edit.setPlaceholderText("Optional start:end in ns (blank = pure physical gating)")
         rw_edit.setEnabled(num_cs > 1)
         form.addRow("Ref Window (ns):", rw_edit)
 
@@ -518,15 +548,23 @@ class MtgeomTool(ToolInstance):
         if dlg.exec() != self._QDialog.Accepted:
             return
 
-        out_path = Path(out_edit.text().strip())
-        if not str(out_path):
+        out_text = out_edit.text().strip()
+        if not out_text:
+            self._QMessageBox.warning(
+                self.tool_window.ui_area,
+                "mtgeom Export",
+                "Please choose a non-empty output folder.",
+            )
             return
+        out_path = Path(out_text)
 
         ref_model = self._resolve_model(self.ref_combo.currentData())
         rw_text = rw_edit.text().strip() or None
         tl_text = tl_edit.text().strip() or None
 
-        prog = self._QProgressDialog("Running mtgeom v6.1 trajectory export...", "Cancel", 0, 100, self.tool_window.ui_area)
+        prog = self._QProgressDialog(
+            f"Running mtgeom v{__version__} export...", "Cancel", 0, 100, self.tool_window.ui_area
+        )
         prog.setWindowTitle("mtgeom Export")
         prog.setWindowModality(self._Qt.WindowModal)
         prog.setMinimumDuration(0)
@@ -569,7 +607,7 @@ class MtgeomTool(ToolInstance):
             msg_box.setWindowTitle("mtgeom Export Complete")
             msg_box.setText(
                 f"Exported {len(res.frame_results)} analyzed frame(s), "
-                f"{len(res.lateral_events)} significant lateral event(s), "
+                f"{len(res.lateral_events)} lateral event(s), "
                 f"and {n_fig} figure file(s).\n\nOutput folder:\n{out_path}"
             )
             open_btn = msg_box.addButton("Open Output Folder", self._QMessageBox.ActionRole)
@@ -577,15 +615,16 @@ class MtgeomTool(ToolInstance):
             msg_box.exec()
             if msg_box.clickedButton() == open_btn:
                 self._open_folder(out_path)
+        except ExportCancelledError:
+            prog.close()
         except Exception as exc:
             prog.close()
-            if "cancelled" not in str(exc).lower():
-                self._QMessageBox.critical(
-                    self.tool_window.ui_area,
-                    "mtgeom Export Failed",
-                    f"Export failed:\n{exc}",
-                )
-                self.session.logger.error(f"[mtgeom] Export failed: {exc}")
+            self._QMessageBox.critical(
+                self.tool_window.ui_area,
+                "mtgeom Export Failed",
+                f"Export failed:\n{exc}",
+            )
+            self.session.logger.error(f"[mtgeom] Export failed: {exc}")
 
     def _pick_dir(self, parent_dlg, line_edit):
         chosen = self._QFileDialog.getExistingDirectory(parent_dlg, "Select Output Folder", line_edit.text())
@@ -622,21 +661,26 @@ class MtgeomTool(ToolInstance):
         frame_txt = ""
         if getattr(model, "num_coordsets", 1) > 1:
             frame_txt = f" | Frame {model.active_coordset_id}/{model.num_coordsets}"
-        q_txt = f"{sc['Q_lat_mean']:.3f}" if sc["Q_lat_mean"] is not None else "N/A"
-        rmsd_txt = f"{sc['rmsd_ref_nm']:.2f} nm" if sc["rmsd_ref_nm"] is not None else "N/A"
-        rbend = sc["bend_radius_nm"]
+        q_val = sc.get("Q_lat_mean")
+        q_txt = f"{q_val:.3f}" if (q_val is not None and np.isfinite(q_val)) else "N/A"
+        ilr_val = sc.get("ILR_pct")
+        if ilr_val is not None and np.isfinite(ilr_val):
+            ilr_txt = "0.0%" if abs(ilr_val) < 0.05 else f"{ilr_val:+.1f}%"
+        else:
+            ilr_txt = "N/A"
+        rbend = sc.get("bend_radius_nm")
         bend_txt = f"{rbend:.0f} nm" if (rbend is not None and np.isfinite(rbend) and rbend < 1e4) else "Straight"
         self.summary_label.setText(
             f"<b>{model.name}</b> ({res.structure.resolution}, {res.structure.selection_mode}){frame_txt}<br>"
             f"Topology: <b>{rep.topology_class}</b> ({rep.n_monomers_total} mon, {rep.n_protofilaments} PFs) | "
             f"Seam: <b>{rep.seam_interface_id}</b><br>"
-            f"R = <b>{sc['radius_mean_nm']:.2f} nm</b> (Ref {res.user_baseline.radius_nm:.2f}) | "
-            f"e_max = <b>{format_metric(sc['e_memet_max'], '.3f')}</b> | "
-            f"η_max = <b>{format_metric(sc['eta_max'], '.2f')}</b> | "
+            f"R = <b>{format_metric(sc.get('radius_mean_nm'), '.2f')} nm</b> (Ref {format_metric(res.user_baseline.radius_nm, '.2f')}) | "
+            f"e_max = <b>{format_metric(sc.get('e_memet_max'), '.3f')}</b> | "
+            f"η_max = <b>{format_metric(sc.get('eta_max'), '.2f')}</b> | "
             f"R_bend = <b>{bend_txt}</b><br>"
-            f"Q_lat = <b>{q_txt}</b> | F_sep = <b>{format_metric(sc['F_lat_sep'], '.1%')}</b> | "
-            f"RMSD_ref = <b>{rmsd_txt}</b> | "
-            f"N_det = <b>{sc['N_detached']}</b> (abn={sc['N_lattice_attached_abnormal']})"
+            f"Q_lat = <b>{q_txt}</b> | F_sep = <b>{format_metric(sc.get('F_lat_sep'), '.1%')}</b> | "
+            f"ILR = <b>{ilr_txt}</b> | "
+            f"N_det = <b>{sc.get('N_detached', 0)}</b> (abn={sc.get('N_lattice_attached_abnormal', 0)})"
         )
 
         # Populate PF table
@@ -646,9 +690,9 @@ class MtgeomTool(ToolInstance):
             vals = [
                 f"PF{pm['pf_id']:02d}",
                 str(pm["n_monomers"]),
-                f"{pm['theta_rad_deg']:+.2f}",
-                f"{pm['theta_tip_deg']:+.2f}" if np.isfinite(pm["theta_tip_deg"]) else "N/A",
-                f"{pm['line_rmse_nm']:.3f}",
+                format_metric(pm.get("theta_rad_deg"), "+.2f"),
+                format_metric(pm.get("theta_tip_deg"), "+.2f"),
+                format_metric(pm.get("line_rmse_nm"), ".3f"),
             ]
             for c, txt in enumerate(vals):
                 item = self._QTableWidgetItem(txt)
@@ -665,8 +709,13 @@ class MtgeomTool(ToolInstance):
         for r, im in enumerate(ifcs):
             is_seam = im["interface_id"] == seam_id
             label = f"★ {im['interface_id']}" if is_seam else im["interface_id"]
-            dd_max = im["delta_d_perp_max_nm"]
-            q_min = im["Q_lat_min"]
+            ilr_e = im.get("ILR_pct")
+            if ilr_e is not None and np.isfinite(ilr_e) and abs(ilr_e) < 0.05:
+                ilr_e_txt = "0.0"
+            else:
+                ilr_e_txt = format_metric(ilr_e, "+.1f")
+            dd_max = im.get("delta_d_perp_max_nm")
+            q_min = im.get("Q_lat_min")
             states = [p["state"] for p in im["pairs"]]
             if "separated" in states:
                 status = "SEPARATED"
@@ -683,8 +732,9 @@ class MtgeomTool(ToolInstance):
             vals = [
                 label,
                 im["lattice_kind"],
-                f"{dd_max:+.2f}" if np.isfinite(dd_max) else "N/A",
-                f"{q_min:.3f}" if np.isfinite(q_min) else "N/A",
+                ilr_e_txt,
+                format_metric(dd_max, "+.2f"),
+                format_metric(q_min, ".3f"),
                 status,
             ]
             for c, txt in enumerate(vals):
