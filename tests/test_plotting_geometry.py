@@ -353,7 +353,79 @@ def test_contact_retention_weights_pbc_and_new_partners():
     assert final.interface_metrics[0]["ILR_pct"]==pytest.approx(100*(1-weights(.5)/weights(.8)))
     assert final.interface_metrics[1]["ILR_pct"]==pytest.approx(100)
     assert final.summary_card["ILR_pct"]==pytest.approx(100*(1-weights(.5)/(weights(.8)+weights(.6))))
+    assert final.summary_card["T_gap_nm_inv3"]==0.0
     assert final.interface_metrics[0]["pairs"][0]["local_ILR_pct"]==pytest.approx(final.interface_metrics[0]["ILR_pct"])
+
+
+def test_ilr_scheme_a_includes_gap_flanking_and_excludes_unrelated_pairs():
+    from mtgeom.retention import Retention, weights
+
+    # 3-PF system: PF1 (x=0), PF2 (x=0.8), PF3 (x=1.6)
+    pfs = [SimpleNamespace(pf_id=i + 1, slot_idx=i, monomer_indices=[i]) for i in range(3)]
+    st = SimpleNamespace(
+        resolution="CG",
+        monomers=[SimpleNamespace(crr_indices=np.array([i])) for i in range(3)],
+    )
+
+    def _run_case(interfaces, truncated):
+        topo = SimpleNamespace(
+            protofilaments=pfs,
+            interfaces=interfaces,
+            integrity_report=SimpleNamespace(
+                estimated_lattice_pf_count=3,
+                truncated_protofilaments=truncated,
+            ),
+        )
+        r = Retention(st, topo)
+
+        def eval_frame(xs):
+            ifc_rows = [
+                dict(
+                    kind=ifc.kind,
+                    pf_i=ifc.pf_i,
+                    pf_j=ifc.pf_j,
+                    pairs=[dict(monomer_i=ifc.pf_i - 1, monomer_j=ifc.pf_j - 1)],
+                )
+                for ifc in interfaces
+            ]
+            fr = SimpleNamespace(summary_card={}, interface_metrics=ifc_rows, warnings=[])
+            r.add(fr, np.array([[v, 0.0, 0.0] for v in xs]))
+            return fr
+
+        f0 = eval_frame([0.0, 0.8, 1.6])
+        # Frame 1: PF1 & PF3 come close (0.6 nm apart), PF2 moves far away (5.0 nm)
+        f1 = eval_frame([0.0, 5.0, 0.6])
+        return f0, f1
+
+    # 1. Intact ring with only native (1,2) and (2,3): non-adjacent (1,3) collision is EXCLUDED
+    intact_ifcs = [
+        SimpleNamespace(kind="native_interface", pf_i=1, pf_j=2),
+        SimpleNamespace(kind="native_interface", pf_i=2, pf_j=3),
+    ]
+    _, f1_intact = _run_case(intact_ifcs, [])
+    assert f1_intact.summary_card["T_gap_nm_inv3"] == 0.0
+    assert f1_intact.summary_card["T_nm_inv3"] == 0.0
+    assert f1_intact.summary_card["ILR_pct"] == pytest.approx(100.0)
+
+    # 2. open_boundary (PF1-PF3 flanking missing PF2): cross-gap S(1,3) IS INCLUDED in T & ILR
+    open_ifcs = [
+        SimpleNamespace(kind="native_interface", pf_i=1, pf_j=2),
+        SimpleNamespace(kind="open_boundary", pf_i=1, pf_j=3),
+    ]
+    f0_open, f1_open = _run_case(open_ifcs, [])
+    assert f0_open.summary_card["T_gap_nm_inv3"] == 0.0
+    assert f1_open.summary_card["T_gap_nm_inv3"] == pytest.approx(weights(0.6))
+    assert f1_open.summary_card["T_nm_inv3"] == pytest.approx(weights(0.6))
+    assert f1_open.summary_card["ILR_pct"] == pytest.approx(100.0 * (1.0 - weights(0.6) / weights(0.8)))
+    # open_boundary with s0=0 keeps ILR_pct as NaN rather than dividing by zero
+    assert np.isnan(f1_open.interface_metrics[1]["ILR_pct"])
+    assert f1_open.interface_metrics[1]["S_e_nm_inv3"] == pytest.approx(weights(0.6))
+
+    # 3. Truncated PF2 (pf_id=2, slot_idx=1): flanking (PF1, PF3) IS INCLUDED even without open_boundary
+    _, f1_trunc = _run_case(intact_ifcs, [{"pf_id": 2, "slot_idx": 1}])
+    assert f1_trunc.summary_card["T_gap_nm_inv3"] == pytest.approx(weights(0.6))
+    assert f1_trunc.summary_card["T_nm_inv3"] == pytest.approx(weights(0.6))
+    assert f1_trunc.summary_card["ILR_pct"] == pytest.approx(100.0 * (1.0 - weights(0.6) / (2.0 * weights(0.8))))
 
 
 

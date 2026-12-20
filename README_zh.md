@@ -1,8 +1,8 @@
-# `mtgeom` — 微管三维几何、完整性与界面损失率分析工具（v0.6.4）
+# `mtgeom` — 微管三维几何、完整性与界面损失率分析工具（v0.6.5）
 
 [English](README.md) | [简体中文](README_zh.md)
 
-> **版本与维护说明（v0.6.4）：** 当前阶段专注于 **UCSF ChimeraX 插件（`ChimeraX-mtgeom`）** 的修复与完善；**独立 Python 包与命令行端暂缓更新，Python 安装包（`.whl`）下载已暂时关闭**（已从 GitHub Releases 下架）。请使用下方自包含的 ChimeraX 插件安装包。
+> **版本与维护说明（v0.6.5）：** 当前阶段专注于 **UCSF ChimeraX 插件（`ChimeraX-mtgeom`）** 的修复与完善；**独立 Python 包与命令行端暂缓更新，Python 安装包（`.whl`）下载已暂时关闭**（已从 GitHub Releases 下架）。请使用下方自包含的 ChimeraX 插件安装包。
 
 **`mtgeom`** 是一套面向科研人员的微管（Microtubule）三维原丝几何、界面损失率（ILR）与结构失稳分析工具，当前以 **UCSF ChimeraX 原生交互插件** 形式维护发布。
 
@@ -10,7 +10,7 @@
 
 ---
 
-## 核心特性（v0.6.4）
+## 核心特性（v0.6.5）
 
 - **Stage 0 微管完整性体检与规范拓扑识别**：
   - 防短管 PCA $90^\circ$ 翻转的共识定轴与稳健拟圆（仅对 $<180^\circ$ 小弧片启用软半径护栏）；
@@ -32,8 +32,8 @@
 - **严格仅保留用户参考基线**：
   - 不内置任何个人模型或人工理想晶格基线；参考半径、参考界面间距与原生接触库均严格提取自用户 `--ref` 结构、轨迹参考帧/平衡窗或单帧纯几何自身（`self_structure_only`），附 11 项溯源元数据。
 - **界面损失率（ILR）与 5 张中英文双语科研图 + UCSF ChimeraX 原生插件**：
-  - 基于 Martini 核心 BB+SC（α 1–436、β 1–427）相对首帧/参考态计算界面损失率 `ILR(t) = (1 - T(t)/T(0)) × 100%`（0% 为基准，正值/红 = 接触损失，负值/蓝 = 收紧/增强），已完整接入 ChimeraX 实时分析、双静态对比、侧边栏摘要卡片与 Interfaces 表，并移除面板与日志中的 `RMSD_ref` 展示；
-  - 五图版输出 S1 局部界面损失率与径向倾角、S2 轴向 Q 分布、T1 整管四行原始轨迹（首行整合 ILR 与同步右侧 `T` 双轴，无 RMSD）、T2 逐缝 `RdBu_r` 界面损失率热图（0% 居中，红=损失/蓝=增强）和 T3 正端外翻角与径向位移。详见[界面损失率定义](docs/CONTACT_RETENTION.md)；
+  - 基于 Martini 核心 BB+SC（α 1–436、β 1–427）相对首帧/参考态计算环向界面损失率 `ILR(t) = (1 - T(t)/T(0)) × 100%`（**方案 A**：`T = T_native + T_gap`，同时纳入缺丝/截断缺口两侧原丝对的新闭合接触并排除无关对侧碰撞，完整 13 原丝体系与仅原生缝 100% 等价；`timeseries.csv` 新增 `T_gap_nm_inv3`）；已完整接入 ChimeraX 实时分析、双静态对比、侧边栏摘要卡片与 Interfaces 表，并移除面板与日志中的 `RMSD_ref` 展示；
+  - 五图版输出 S1 局部界面损失率与径向倾角、S2 轴向 Q 分布、T1 整管四行原始轨迹（首行整合 ILR 与同步右侧 `T` 双轴，无 RMSD）、T2 逐缝 `RdBu_r` 界面损失率热图（0% 居中，红=损失/蓝=增强）和 T3 正端外翻角与径向位移。详见[界面损失率定义](docs/CONTACT_RETENTION.md)与[完整技术文档（目的、功能、算法与出图）](docs/SOFTWARE_ARCHITECTURE_ZH.md)；
   - ChimeraX 侧边栏插件支持一键分析、5 图层独立勾选（含原丝 PF 标签）、Seam 对齐确定性相机视角与 **轨迹播放实时联动**。
 
 ---
@@ -42,10 +42,10 @@
 
 ### UCSF ChimeraX 插件（当前唯一维护与下载入口）
 普通用户**无需安装 Python 或额外依赖**：
-1. 在 [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) 下载单文件安装包 `chimerax_mtgeom-0.6.4-py3-none-any.whl`；
+1. 在 [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) 下载单文件安装包 `chimerax_mtgeom-0.6.5-py3-none-any.whl`；
 2. 打开 UCSF ChimeraX（1.6+ / 1.10），直接将 `.whl` 文件**拖进 ChimeraX 窗口**，或在底部命令行输入：
    ```text
-   toolshed install "你的路径/chimerax_mtgeom-0.6.4-py3-none-any.whl" reinstall true
+   toolshed install "你的路径/chimerax_mtgeom-0.6.5-py3-none-any.whl" reinstall true
    ```
 3. 重启后点击顶部菜单 **`Tools → Structure Analysis → mtgeom`**，或在命令行输入 `mtgeom analyze #1`。
 

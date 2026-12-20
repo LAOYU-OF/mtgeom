@@ -1,6 +1,6 @@
-# UCSF ChimeraX Plugin Guide (`ChimeraX-mtgeom`, v0.6.4)
+# UCSF ChimeraX Plugin Guide (`ChimeraX-mtgeom`, v0.6.5)
 
-`ChimeraX-mtgeom` brings the full `mtgeom` v0.6.4 numerical engine directly into **UCSF ChimeraX (1.6+ / 1.10)** with an interactive side-pane GUI, live trajectory scrubbing sync, native `mtgeom analyze` / `mtgeom export` commands, and five toggleable 3D layers.
+`ChimeraX-mtgeom` brings the full `mtgeom` v0.6.5 numerical engine directly into **UCSF ChimeraX (1.6+ / 1.10)** with an interactive side-pane GUI, live trajectory scrubbing sync, native `mtgeom analyze` / `mtgeom export` commands, and five toggleable 3D layers.
 
 > **Note:** Standalone Python package & CLI updates and downloads are temporarily paused while development focuses on the UCSF ChimeraX plugin.
 
@@ -11,12 +11,12 @@
 ### For End Users (Single Self-Contained `.whl`, Zero External Dependencies)
 The plugin wheel bundles the pure-Python `mtgeom` core and uses ChimeraX's built-in `numpy` and `scipy` — **no external Python environment is required**.
 
-1. Download `chimerax_mtgeom-0.6.4-py3-none-any.whl` from the [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) page.
+1. Download `chimerax_mtgeom-0.6.5-py3-none-any.whl` from the [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) page.
 2. Open UCSF ChimeraX and either:
    - **Drag and drop** the `.whl` file directly into the ChimeraX window, **or**
    - Run in the ChimeraX command line:
      ```text
-     toolshed install "/path/to/chimerax_mtgeom-0.6.4-py3-none-any.whl" reinstall true
+     toolshed install "/path/to/chimerax_mtgeom-0.6.5-py3-none-any.whl" reinstall true
      ```
 3. Restart ChimeraX once after installation (or upgrade with `reinstall true`).
 
@@ -106,4 +106,4 @@ The target model contains an `mtgeom Overlay (<model name>)` group in the Chimer
 
 Running `mtgeom analyze ... --chimerax` from the terminal exports `MT_Axis.bild`, `PF_Lines.bild`, `Interface_Links.bild`, `Reference_Overlay.bild`, and `visualize.cxc`. Open `visualize.cxc` in an empty ChimeraX session to load the layers, native `PF_Labels`, and the `view_ring`, `view_seam`, and `view_max_sep` presets. ChimeraX can open these exports without the mtgeom plugin. For trajectory exports, keep `overlay_frame.dcd` beside the script. It applies the last analyzed coordinates to the source topology before ChimeraX draws the overlays.
 
-Exported figures (from `mtgeom export` or the GUI Export dialog) use the v0.6.4 five-figure layout: `S1` (local ILR + radial tilt), `S2` (orthogonal views + axial `Q`, no cyan boxes), `T1` (4 raw whole-tube panels with synced ILR + `T` dual axis and no RMSD), `T2` (single `RdBu_r` per-interface ILR heatmap centered at 0%, red = loss / blue = gain), and `T3` (plus-end flaring, radial shift, and final flaring bar chart).
+Exported figures (from `mtgeom export` or the GUI Export dialog) use the v0.6.5 five-figure layout: `S1` (local ILR + radial tilt), `S2` (orthogonal views + axial `Q`, no cyan boxes), `T1` (4 raw whole-tube panels with synced ILR + `T` dual axis and no RMSD), `T2` (single `RdBu_r` per-interface ILR heatmap centered at 0%, red = loss / blue = gain), and `T3` (plus-end flaring, radial shift, and final flaring bar chart).

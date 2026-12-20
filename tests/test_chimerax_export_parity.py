@@ -235,7 +235,7 @@ def test_chimerax_static_external_reference_matches_cli(bundle_cmd, lattice, tmp
     assert result.summary_dict["summary_card_final"]["ILR_pct"] == pytest.approx(0.0)
     np.testing.assert_allclose(direct.frame_results[0].axis_unit, cli.frame_results[0].axis_unit)
     direct_card = direct.summary_dict["summary_card_final"]
-    cli_card_no_ilr = {k: v for k, v in cli.summary_dict["summary_card_final"].items() if k not in ("ILR_pct", "T_nm_inv3")}
+    cli_card_no_ilr = {k: v for k, v in cli.summary_dict["summary_card_final"].items() if k not in ("ILR_pct", "T_nm_inv3", "T_gap_nm_inv3")}
     assert direct_card == cli_card_no_ilr
 
 

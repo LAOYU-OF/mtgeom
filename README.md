@@ -1,8 +1,8 @@
-# `mtgeom` — Microtubule 3D Geometry, Integrity & Interface Loss Rate (v0.6.4)
+# `mtgeom` — Microtubule 3D Geometry, Integrity & Interface Loss Rate (v0.6.5)
 
 [English](README.md) | [简体中文](README_zh.md)
 
-> **Release Focus Notice (v0.6.4):** Development is currently focused on the **UCSF ChimeraX plugin (`ChimeraX-mtgeom`)**. Standalone Python package & CLI maintenance and downloads are **temporarily paused / closed** (the Python `.whl` download has been removed from GitHub Releases). Please use the self-contained ChimeraX plugin below.
+> **Release Focus Notice (v0.6.5):** Development is currently focused on the **UCSF ChimeraX plugin (`ChimeraX-mtgeom`)**. Standalone Python package & CLI maintenance and downloads are **temporarily paused / closed** (the Python `.whl` download has been removed from GitHub Releases). Please use the self-contained ChimeraX plugin below.
 
 **`mtgeom`** is a biophysically grounded tool for quantitative 3D analysis of microtubule (MT) protofilament geometry, structural integrity, interface loss rate (ILR), and disassembly dynamics, delivered as a native **UCSF ChimeraX plugin**.
 
@@ -10,7 +10,7 @@ It natively supports **static structures** (`PDB`, `mmCIF`, `GRO`) and **MD traj
 
 ---
 
-## Key Capabilities (v0.6.4)
+## Key Capabilities (v0.6.5)
 
 | Capability | Design & Biophysical Rationale |
 |---|---|
@@ -23,18 +23,18 @@ It natively supports **static structures** (`PDB`, `mmCIF`, `GRO`) and **MD traj
 | **Dynamic Connectivity Graph $G(t)=(V,E(t))$** | Distinguishes local interface opening (`N_lattice_attached_abnormal`) from true detachment from the anchored main lattice (`N_detached`, `N_detached_monomer`, `N_detached_dimer`, `N_detached_oligomer`, plus fragment lifecycle tracking). |
 | **Event Detection & Optional Reference Window** | Default `ref_window=None` applies pure physical dual-threshold + `≥ 1.0 ns` persistence gating (avoiding biased variance estimates from position-restrained NVT/NPT phases). Passing explicit `--ref-window START:END` enables full stationarity checks, Geyer ACF/$\tau_{\text{corr}}$ block averaging, BH-FDR ($q < 0.05$) / BY testing, and $t_{\text{onset}}$ confidence intervals. |
 | **User-Reference-Only Baseline Policy** | Never imposes hardcoded personal models or synthetic ideal lattices. Baselines are extracted strictly from the user's `--ref` structure, trajectory reference frame/window, or standalone `self_structure_only` pure geometry, with 11-field metadata provenance. |
-| **Interface Loss Rate (ILR) & Five Figures** | Martini core BB+SC ($\alpha$ 1–436, $\beta$ 1–427) interface loss rate `ILR(t) = (1 - T(t)/T(0)) × 100%` relative to Frame 1 / reference (0% baseline, positive/red = loss, negative/blue = tightening/gain), integrated directly into ChimeraX live analysis, static+ref comparison, Summary Card, Interfaces table, and 5 figures (`S1` local ILR & radial tilt, `S2` axial `Q`, `T1` 4 raw whole-tube panels with synced ILR + `T` dual axis and no RMSD, `T2` per-interface `RdBu_r` ILR heatmap centered at 0%, `T3` plus-end flaring & radial shift). [ILR definition](docs/CONTACT_RETENTION.md) |
+| **Interface Loss Rate (ILR) & Five Figures** | Martini core BB+SC ($\alpha$ 1–436, $\beta$ 1–427) ring-wide interface loss rate `ILR(t) = (1 - T(t)/T(0)) × 100%` (Scheme A: `T = T_native + T_gap`, including cross-gap flanking pairs across missing/truncated PFs while excluding opposite-wall collisions; `T_gap_nm_inv3` exported in `timeseries.csv`; 100% identical to native-only on intact 13-PF tubes), integrated directly into ChimeraX live analysis, static+ref comparison, Summary Card, Interfaces table, and 5 figures (`S1`–`T3`). [ILR definition](docs/CONTACT_RETENTION.md) · [Chinese technical manual](docs/SOFTWARE_ARCHITECTURE_ZH.md) |
 
 ---
 
 ## Installation
 
 ### UCSF ChimeraX Plugin (Active & Recommended)
-Download `chimerax_mtgeom-0.6.4-py3-none-any.whl` from the [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) page (pure Python, self-contained — no external `mtgeom` or Python install needed!), then either:
+Download `chimerax_mtgeom-0.6.5-py3-none-any.whl` from the [GitHub Releases](https://github.com/LAOYU-OF/mtgeom/releases) page (pure Python, self-contained — no external `mtgeom` or Python install needed!), then either:
 - **Drag and drop** the `.whl` file directly into the UCSF ChimeraX window, **or**
 - Run in the ChimeraX command line:
   ```text
-  toolshed install "/path/to/chimerax_mtgeom-0.6.4-py3-none-any.whl" reinstall true
+  toolshed install "/path/to/chimerax_mtgeom-0.6.5-py3-none-any.whl" reinstall true
   ```
 Then open **`Tools → Structure Analysis → mtgeom`** or run `mtgeom analyze #1`. See [`docs/CHIMERAX_GUIDE.md`](docs/CHIMERAX_GUIDE.md) for the complete GUI & command guide.
 
